@@ -407,7 +407,7 @@ def finalize_recording(rec_path):
                 return
             st = os.stat(rec_path)
             cmd = ["ffmpeg", "-nostdin", "-loglevel", "error", "-y", "-i", rec_path,
-                   "-c:v", "libx264", "-preset", "veryfast", "-crf", "28", "-pix_fmt", "yuv420p",
+                   "-c:v", "copy",
                    "-an", "-movflags", "+faststart", "-f", "mp4", part]
             res = subprocess.run(cmd, capture_output=True, timeout=4 * 3600)
             if res.returncode == 0 and os.path.getsize(part) > 1024:
@@ -674,19 +674,18 @@ class LiveMp4Writer:
     das schon WAEHREND der Aufnahme lesbar ist (Live-Archiv). Gleiche Schnittstelle wie cv2.VideoWriter.
     Faellt ffmpeg aus, wird der Grund geloggt und mit dem alten OpenCV-Writer weitergeschrieben."""
 
-    def __init__(self, path, fps, w, h):
-        self.path, self.fps, self.w, self.h = path, fps, w, h
+    def __init__(self, path, fps, w, h, rtsp_url=""):
+        self.path, self.fps, self.w, self.h, self.direct = path, fps, w, h, bool(rtsp_url)
         self.proc, self.cv, self.err = None, None, None
         try:
             self.err = tempfile.TemporaryFile()
-            self.proc = subprocess.Popen(
-                ["ffmpeg", "-nostdin", "-loglevel", "error", "-y",
-                 "-f", "rawvideo", "-pix_fmt", "bgr24", "-s", f"{w}x{h}", "-framerate", f"{fps:.3f}", "-i", "-",
-                 "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2",
-                 "-c:v", "mpeg4", "-q:v", "5", "-g", "15", "-pix_fmt", "yuv420p", "-an",
-                 "-movflags", "+frag_keyframe+empty_moov+default_base_moof", "-flush_packets", "1",
-                 "-f", "mp4", path],
-                stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=self.err)
+            cmd = (["ffmpeg", "-nostdin", "-loglevel", "error", "-y", "-rtsp_transport", "tcp", "-i", rtsp_url,
+                    "-c:v", "copy", "-an", "-movflags", "+frag_keyframe+empty_moov+default_base_moof", "-flush_packets", "1", "-f", "mp4", path]
+                   if self.direct else
+                   ["ffmpeg", "-nostdin", "-loglevel", "error", "-y", "-f", "rawvideo", "-pix_fmt", "bgr24", "-s", f"{w}x{h}", "-framerate", f"{fps:.3f}", "-i", "-",
+                    "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "26", "-g", "15", "-pix_fmt", "yuv420p", "-an",
+                    "-movflags", "+frag_keyframe+empty_moov+default_base_moof", "-flush_packets", "1", "-f", "mp4", path])
+            self.proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL if self.direct else subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=self.err)
         except Exception as e:
             print(f"[Recorder] ffmpeg konnte nicht gestartet werden: {e}")
             self.proc = None
@@ -711,6 +710,8 @@ class LiveMp4Writer:
         return self.proc is not None and self.proc.poll() is None
 
     def write(self, frame):
+        if getattr(self, 'direct', False):
+            return
         if frame.shape[1] != self.w or frame.shape[0] != self.h:
             return
         if self.cv is None and (self.proc is None or self.proc.poll() is not None):
@@ -729,7 +730,7 @@ class LiveMp4Writer:
             self.cv = None
         if self.proc is not None:
             try:
-                self.proc.stdin.close()
+                self.proc.terminate() if getattr(self, 'direct', False) else self.proc.stdin.close()
             except Exception:
                 pass
             try:
@@ -751,6 +752,9 @@ class CameraStreamWorker:
         self.running = True
         self.lock = threading.Lock()
         self.latest_jpeg = None
+        self.hd_jpeg = None
+        self.hd_proc = None
+        self.last_view_time = 0.0
         self.latest_raw_shape = (720, 1280)
         self.last_frame_time = time.time()
         self.connected = False
@@ -802,10 +806,33 @@ class CameraStreamWorker:
         self._close_writer()
         self._close_events()
 
+    def _hd_live(self, url):
+        try:
+            proc = subprocess.Popen(["ffmpeg", "-nostdin", "-loglevel", "error", "-rtsp_transport", "tcp", "-i", url, "-vf", "fps=8", "-q:v", "3", "-f", "image2pipe", "-vcodec", "mjpeg", "-"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            self.hd_proc = proc
+            buf = bytearray()
+            while self.running and (time.time() - self.last_view_time < 4.0):
+                c = proc.stdout.read(16384)
+                if not c: break
+                buf.extend(c)
+                a, b = buf.find(b"\xff\xd8"), buf.find(b"\xff\xd9")
+                if a != -1 and b > a:
+                    with self.lock: self.hd_jpeg = bytes(buf[a:b+2])
+                    del buf[:b+2]
+        except Exception: pass
+        finally:
+            if self.hd_proc: self.hd_proc.kill()
+            self.hd_proc = None
+            with self.lock: self.hd_jpeg = None
+
     def get_jpeg(self):
+        self.last_view_time = time.time()
+        u = self.config.get("rtsp_url", "").strip()
+        if u and not self.config.get("privacy_zones") and self.hd_proc is None:
+            threading.Thread(target=self._hd_live, args=(u,), daemon=True).start()
         with self.lock:
-            if self.latest_jpeg is not None:
-                return self.latest_jpeg
+            if self.hd_jpeg is not None: return self.hd_jpeg
+            if self.latest_jpeg is not None: return self.latest_jpeg
         return self._generate_placeholder_jpeg("Verbinde Kamera...")
 
     def _generate_placeholder_jpeg(self, text):
@@ -919,7 +946,7 @@ class CameraStreamWorker:
 
             h, w = frame.shape[:2]
             out_fps = max(5.0, min(30.0, float(fps if fps and fps > 0 else 15.0)))
-            self.writer = LiveMp4Writer(filepath, out_fps, w, h)
+            self.writer = LiveMp4Writer(filepath, out_fps, w, h, rtsp_url="" if self.config.get("privacy_zones") else self.config.get("rtsp_url", "").strip())
             self.current_rec_start = now
             self.current_rec_date = today_str
             self.current_rec_mode = mode
@@ -957,7 +984,7 @@ class CameraStreamWorker:
                 with self.lock:
                     self.latest_jpeg = self._generate_placeholder_jpeg("Verbinde Stream (Watchdog)...")
                 try:
-                    cap = cv2.VideoCapture(rtsp_url, cv2.CAP_FFMPEG)
+                    u = rtsp_url[:-8]+"/stream2" if rtsp_url.endswith("/stream1") else rtsp_url; cap = cv2.VideoCapture(u, cv2.CAP_FFMPEG)
                     cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
                 except Exception:
                     cap = None
