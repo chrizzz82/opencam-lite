@@ -1,2307 +1,2021 @@
 import os
+import io
 import re
-import json
+import cv2
 import time
-import html
-import shutil
+import json
 import uuid
-import threading
+import base64
+import socket
 import subprocess
-from datetime import datetime
-from pathlib import Path
-from typing import Dict, List, Optional
-from xml.sax.saxutils import escape as xml_escape
-
+import queue
+import shutil
+import tempfile
+import zipfile
+import hashlib
+import threading
+import datetime
 import requests
-from fastapi import FastAPI, Form, HTTPException, Request
-from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
+import numpy as np
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from functools import wraps
+from flask import (
+    Flask, Response, render_template, request, jsonify,
+    session, redirect, url_for, send_file, abort, after_this_request
+)
+from werkzeug.security import generate_password_hash, check_password_hash
 
-app = FastAPI(title="Mediathek-STRM")
+APP_VERSION = "v0.3.0"
+GITHUB_REPO = os.environ.get("GITHUB_REPO", "chrizzz82/opencam-lite")
+PORT = int(os.environ.get("PORT", 7777))
 
-DATA_DIR = Path("/data")
-DATA_DIR.mkdir(parents=True, exist_ok=True)
-CONFIG_FILE = DATA_DIR / "config.json"
-STATE_FILE = DATA_DIR / "state.json"
+# RTSP über TCP erzwingen und Timeout setzen (verhindert Hänger bei Tapo/Hikvision)
+os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = "rtsp_transport;tcp|stimeout;5000000"
 
-MVW_API_URL = "https://mediathekviewweb.de/api/query"
-USER_AGENT = "Mediathek-STRM/1.0 (Jellyfin Companion)"
+TEMPLATE_DIR = "templates" if os.path.isdir("templates") and os.path.exists(os.path.join("templates", "index.html")) else "."
+app = Flask(__name__, template_folder=TEMPLATE_DIR)
 
-state_lock = threading.Lock()
-stream_cache: Dict[str, dict] = {}
-cancel_requested = threading.Event()
+CONFIG_DIR = os.environ.get("CONFIG_DIR", "/config")
+RECORDINGS_DIR = os.environ.get("RECORDINGS_DIR", "/recordings")
 
-active_procs = []
-procs_lock = threading.Lock()
-
-progress_state = {
-    "active": False,
-    "percent": 0,
-    "current": "",
-    "done": 0,
-    "total": 0,
-    "last_msg": ""
-}
-
-# Vollständige Sprachübersetzungen (Deutsch / English)
-TRANSLATIONS = {
-    "de": {
-        "nav_catalog": "ÖRR Mediathek",
-        "nav_youtube": "YouTube / URL-Import",
-        "nav_search": "Mediathek-Suche",
-        "nav_library": "Bibliothek",
-        "nav_settings": "Einstellungen",
-        "progress_working": "Verarbeite...",
-        "btn_cancel": "Abbrechen",
-        "msg_cancelled": "Vorgang abgebrochen.",
-        "msg_catalog_cancelled": "Katalog-Sync abgebrochen.",
-        "msg_download_cancelled": "Download abgebrochen.",
-        "msg_ready": "Bereit",
-        "catalog_heading": "Öffentlich-Rechtlicher Programmkatalog (DACH)",
-        "catalog_desc": "Automatischer Abgleich von ARD, ZDF, Arte, 3sat, KiKa, ORF & SRF direkt in deine Jellyfin-Bibliothek.",
-        "btn_sync_now": "Katalog jetzt abgleichen",
-        "chk_active": "Aktiviert",
-        "chk_auto_sync": "Periodischer Hintergrund-Sync",
-        "label_import_type": "Import-Modus:",
-        "opt_strm": "STRM (0 MB Stream)",
-        "opt_mp4": "MP4-Download (Offline)",
-        "label_max_episodes": "Max. Folgen je Sendung:",
-        "btn_save": "Speichern",
-        "btn_save_selection": "Auswahl speichern",
-        "custom_shows_heading": "Eigene Sendungen zum Katalog hinzufügen",
-        "placeholder_show_title": "Sendungstitel (z.B. Tatort, heute-show)...",
-        "chk_is_movie": "Spielfilm",
-        "btn_add": "Hinzufügen",
-        "no_custom_shows": "Keine benutzerdefinierten Sendungen eingetragen.",
-        "th_title": "Titel",
-        "th_folder": "Zielordner",
-        "th_action": "Aktion",
-        "th_mode": "Modus",
-        "th_date": "Datum",
-        "th_type": "Typ",
-        "btn_delete": "Löschen",
-        "confirm_delete_show": "Möchtest du diese Sendung und alle Dateien wirklich von der Festplatte löschen?",
-        "confirm_delete_entry": "Diesen Eintrag wirklich löschen?",
-        "search_heading": "MediathekViewWeb Durchsuchen",
-        "search_desc": "Durchsuche alle deutschen und internationalen öffentlich-rechtlichen Sender nach Sendungen, Filmen und Dokus.",
-        "search_placeholder": "Titel, Thema oder Stichwort...",
-        "channel_placeholder": "Sender (optional)",
-        "btn_search": "Suchen",
-        "no_results": "Keine Treffer gefunden.",
-        "search_error": "Suchfehler:",
-        "label_entries_count": "Beiträge",
-        "label_movie": "Film",
-        "label_sub": "Als Serie abonnieren",
-        "btn_import": "Importieren",
-        "url_heading": "YouTube & Web-Video Import (yt-dlp)",
-        "url_desc": "Füge beliebige YouTube-Playlists, Kanäle oder Einzelvideos als Serie oder Film direkt zu Jellyfin hinzu.",
-        "label_url": "Video- oder Playlist-URL:",
-        "label_custom_title": "Eigener Serientitel (optional):",
-        "placeholder_auto": "Leer lassen = Automatisch aus Titel",
-        "label_category": "Kategorie / Zielordner:",
-        "btn_import_url": "URL importieren",
-        "subs_heading": "Aktive Abonnements (Auto-Download neuer Folgen)",
-        "no_subs": "Keine aktiven Abonnements.",
-        "btn_sub_cancel": "Abo kündigen",
-        "btn_download_season": "Alle Folgen als MP4 laden",
-        "btn_fetch_all": "Alle Folgen laden",
-        "btn_fetch_all_title": "Alle in der Mediathek verfügbaren Folgen dieser Sendung suchen und importieren",
-        "msg_complete_success": "Vervollständigung abgeschlossen",
-        "btn_download_single": "Als MP4 laden",
-        "show_entries_toggle": "Folgen anzeigen",
-        "settings_heading": "System-Einstellungen & Jellyfin-Anbindung",
-        "label_media_root": "Medien-Wurzelverzeichnis (Jellyfin Mount):",
-        "label_base_url": "Eigene Basis-URL (für Proxy/Streaming):",
-        "label_jellyfin_url": "Jellyfin Server-URL:",
-        "label_jellyfin_api_key": "Jellyfin API-Schlüssel:",
-        "label_default_mode": "Standard-Modus für neue Importe:",
-        "label_sync_interval": "Sync-Intervall (Stunden):",
-        "chk_use_proxy": "STRM-Streams über lokalen Server leiten (Proxy)",
-        "chk_cleanup_expired": "Abgelaufene Beiträge automatisch bereinigen",
-        "btn_save_settings": "Einstellungen speichern",
-        "btn_test_jellyfin": "Jellyfin Verbindung testen",
-        "folder_prefix": "📁",
-        "cat_krimi": "Krimi & Spannung",
-        "cat_filme": "Spielfilme",
-        "cat_kochen": "Kochen & Ernährung",
-        "cat_verbraucher": "Verbraucher & Ratgeber",
-        "cat_doku": "Dokus & Natur",
-        "cat_wissen": "Wissenschaft & Technik",
-        "cat_reise": "Reise & Heimat",
-        "cat_gesundheit": "Gesundheit & Medizin",
-        "cat_satire": "Satire & Comedy",
-        "cat_reportage": "Reportagen & Investigativ",
-        "cat_kultur": "Kultur, Musik & Theater",
-        "cat_kinder": "Kinder & Familie",
-        "cat_sport": "Sport & Highlights"
-    },
-    "en": {
-        "nav_catalog": "Public TV (ÖRR)",
-        "nav_youtube": "YouTube / URL Import",
-        "nav_search": "Mediathek Search",
-        "nav_library": "Library",
-        "nav_settings": "Settings",
-        "progress_working": "Processing...",
-        "btn_cancel": "Cancel",
-        "msg_cancelled": "Operation cancelled.",
-        "msg_catalog_cancelled": "Catalog sync cancelled.",
-        "msg_download_cancelled": "Download cancelled.",
-        "msg_ready": "Ready",
-        "catalog_heading": "Public Broadcasting Catalog (DACH)",
-        "catalog_desc": "Automatic sync of ARD, ZDF, Arte, 3sat, KiKa, ORF & SRF directly into your Jellyfin library.",
-        "btn_sync_now": "Sync catalog now",
-        "chk_active": "Active",
-        "chk_auto_sync": "Periodic background synchronization",
-        "label_import_type": "Import Mode:",
-        "opt_strm": "STRM (0 MB Stream)",
-        "opt_mp4": "MP4 Download (Offline)",
-        "label_max_episodes": "Max. episodes per show:",
-        "btn_save": "Save",
-        "btn_save_selection": "Save selection",
-        "custom_shows_heading": "Add custom shows to catalog",
-        "placeholder_show_title": "Title (e.g. Tatort, heute-show)...",
-        "chk_is_movie": "Single movie",
-        "btn_add": "Add",
-        "no_custom_shows": "No custom shows added.",
-        "th_title": "Title",
-        "th_folder": "Destination folder",
-        "th_action": "Action",
-        "th_mode": "Mode",
-        "th_date": "Date",
-        "th_type": "Type",
-        "btn_delete": "Delete",
-        "confirm_delete_show": "Do you really want to delete this show and all files from disk?",
-        "confirm_delete_entry": "Delete this episode?",
-        "search_heading": "Search MediathekViewWeb",
-        "search_desc": "Search public broadcasting networks for shows, movies and documentaries.",
-        "search_placeholder": "Title, topic or keyword...",
-        "channel_placeholder": "Channel (optional)",
-        "btn_search": "Search",
-        "no_results": "No results found.",
-        "search_error": "Search error:",
-        "label_entries_count": "items",
-        "label_movie": "Movie",
-        "label_sub": "Subscribe as series",
-        "btn_import": "Import",
-        "url_heading": "YouTube & Web Video Import (yt-dlp)",
-        "url_desc": "Add any YouTube playlist, channel or single video as a TV series or movie directly to Jellyfin.",
-        "label_url": "Video or Playlist URL:",
-        "label_custom_title": "Custom Series Title (optional):",
-        "placeholder_auto": "Leave empty = Automatic from video",
-        "label_category": "Category / Folder:",
-        "btn_import_url": "Import URL",
-        "subs_heading": "Active Subscriptions (Auto-download new episodes)",
-        "no_subs": "No active subscriptions.",
-        "btn_sub_cancel": "Cancel subscription",
-        "btn_download_season": "Download all episodes as MP4",
-        "btn_fetch_all": "Fetch all episodes",
-        "btn_fetch_all_title": "Search and import all available episodes of this show",
-        "msg_complete_success": "Completion finished",
-        "btn_download_single": "Download as MP4",
-        "show_entries_toggle": "Show episodes",
-        "settings_heading": "System Settings & Jellyfin Integration",
-        "label_media_root": "Media root directory (Jellyfin Mount):",
-        "label_base_url": "Server Base URL (for streaming/proxy):",
-        "label_jellyfin_url": "Jellyfin Server URL:",
-        "label_jellyfin_api_key": "Jellyfin API Key:",
-        "label_default_mode": "Default mode for new imports:",
-        "label_sync_interval": "Sync interval (hours):",
-        "chk_use_proxy": "Route STRM streams through local server (Proxy)",
-        "chk_cleanup_expired": "Automatically clean up expired entries",
-        "btn_save_settings": "Save settings",
-        "btn_test_jellyfin": "Test Jellyfin connection",
-        "folder_prefix": "📁",
-        "cat_krimi": "Crime & Mystery",
-        "cat_filme": "Movies & Cinema",
-        "cat_kochen": "Cooking & Food",
-        "cat_verbraucher": "Consumer & Advice",
-        "cat_doku": "Documentaries & Nature",
-        "cat_wissen": "Science & Tech",
-        "cat_reise": "Travel & Heritage",
-        "cat_gesundheit": "Health & Medicine",
-        "cat_satire": "Satire & Comedy",
-        "cat_reportage": "Investigative Reports",
-        "cat_kultur": "Culture, Music & Arts",
-        "cat_kinder": "Kids & Family",
-        "cat_sport": "Sports Highlights"
-    }
-}
-
-CATALOG_PRESETS = {
-    "krimi": {
-        "title_key": "cat_krimi",
-        "category": "Serien",
-        "is_movie": False,
-        "shows": [
-            {"title": "Tatort", "channel": "ARD"},
-            {"title": "Polizeiruf 110", "channel": "ARD"},
-            {"title": "Nord bei Nordwest", "channel": "ARD"},
-            {"title": "Der Staatsanwalt", "channel": "ZDF"},
-            {"title": "Ein Fall für zwei", "channel": "ZDF"},
-            {"title": "Der Tatortreiniger", "channel": "NDR"}
-        ]
-    },
-    "filme": {
-        "title_key": "cat_filme",
-        "category": "Filme",
-        "is_movie": True,
-        "shows": [
-            {"title": "Filme im Ersten", "channel": "ARD"},
-            {"title": "Der Fernsehfilm der Woche", "channel": "ZDF"},
-            {"title": "Arte Kino", "channel": "ARTE.DE"},
-            {"title": "Spielfilm", "channel": "3sat"}
-        ]
-    },
-    "kochen": {
-        "title_key": "cat_kochen",
-        "category": "Kochen-Ernaehrung",
-        "is_movie": False,
-        "shows": [
-            {"title": "Die Küchenschlacht", "channel": "ZDF"},
-            {"title": "Besseresser", "channel": "ZDF"},
-            {"title": "Polettos Kochschule", "channel": "NDR"},
-            {"title": "Schmeckt. Perfekt.", "channel": "ZDF"},
-            {"title": "Lecker aufs Land", "channel": "SWR"}
-        ]
-    },
-    "verbraucher": {
-        "title_key": "cat_verbraucher",
-        "category": "Verbraucher",
-        "is_movie": False,
-        "shows": [
-            {"title": "Marktcheck", "channel": "SWR"},
-            {"title": "Servicezeit", "channel": "WDR"},
-            {"title": "WISO", "channel": "ZDF"},
-            {"title": "Markt", "channel": "NDR"},
-            {"title": "Super.Markt", "channel": "rbb"}
-        ]
-    },
-    "doku": {
-        "title_key": "cat_doku",
-        "category": "Dokus",
-        "is_movie": False,
-        "shows": [
-            {"title": "Terra X", "channel": "ZDF"},
-            {"title": "Feuer & Flamme", "channel": "WDR"},
-            {"title": "Leschs Kosmos", "channel": "ZDF"},
-            {"title": "Planet Erde", "channel": ""},
-            {"title": "Erlebnis Erde", "channel": "ARD"}
-        ]
-    },
-    "wissen": {
-        "title_key": "cat_wissen",
-        "category": "Wissen",
-        "is_movie": False,
-        "shows": [
-            {"title": "Quarks", "channel": "WDR"},
-            {"title": "42 - Die Antwort auf fast alles", "channel": "ARTE.DE"},
-            {"title": "Xenius", "channel": "ARTE.DE"},
-            {"title": "Scobel", "channel": "3sat"}
-        ]
-    },
-    "reise": {
-        "title_key": "cat_reise",
-        "category": "Reise-Heimat",
-        "is_movie": False,
-        "shows": [
-            {"title": "Wunderschön!", "channel": "WDR"},
-            {"title": "Eisenbahn-Romantik", "channel": "SWR"},
-            {"title": "Landfrauenküche", "channel": "BR"},
-            {"title": "Grenzenlos", "channel": ""}
-        ]
-    },
-    "gesundheit": {
-        "title_key": "cat_gesundheit",
-        "category": "Gesundheit",
-        "is_movie": False,
-        "shows": [
-            {"title": "Die Ernährungs-Docs", "channel": "NDR"},
-            {"title": "Hauptsache gesund", "channel": "MDR"},
-            {"title": "Visite", "channel": "NDR"},
-            {"title": "Praxis Dr. Weiss", "channel": "SWR"}
-        ]
-    },
-    "satire": {
-        "title_key": "cat_satire",
-        "category": "Satire-Talk",
-        "is_movie": False,
-        "shows": [
-            {"title": "heute-show", "channel": "ZDF"},
-            {"title": "ZDF Magazin Royale", "channel": "ZDF"},
-            {"title": "Die Anstalt", "channel": "ZDF"},
-            {"title": "extra 3", "channel": "NDR"},
-            {"title": "Nuhr im Ersten", "channel": "ARD"}
-        ]
-    },
-    "reportage": {
-        "title_key": "cat_reportage",
-        "category": "Reportagen",
-        "is_movie": False,
-        "shows": [
-            {"title": "STRG_F", "channel": "NDR"},
-            {"title": "Y-Kollektiv", "channel": "Radio Bremen"},
-            {"title": "Panorama", "channel": "NDR"},
-            {"title": "Monitor", "channel": "WDR"},
-            {"title": "Die Story im Ersten", "channel": "ARD"}
-        ]
-    },
-    "kultur": {
-        "title_key": "cat_kultur",
-        "category": "Kultur",
-        "is_movie": False,
-        "shows": [
-            {"title": "Arte Concert", "channel": "ARTE.DE"},
-            {"title": "Rockpalast", "channel": "WDR"},
-            {"title": "Tracks", "channel": "ARTE.DE"},
-            {"title": "Druckfrisch", "channel": "ARD"}
-        ]
-    },
-    "kinder": {
-        "title_key": "cat_kinder",
-        "category": "Kinder",
-        "is_movie": False,
-        "shows": [
-            {"title": "Die Sendung mit der Maus", "channel": "WDR"},
-            {"title": "Löwenzahn", "channel": "ZDF"},
-            {"title": "Die Pfefferkörner", "channel": "NDR"},
-            {"title": "Checker Tobi", "channel": "BR"},
-            {"title": "Wissen macht Ah!", "channel": "WDR"}
-        ]
-    },
-    "sport": {
-        "title_key": "cat_sport",
-        "category": "Sport",
-        "is_movie": False,
-        "shows": [
-            {"title": "Sportschau", "channel": "ARD"},
-            {"title": "das aktuelle sportstudio", "channel": "ZDF"},
-            {"title": "Sport Inside", "channel": "WDR"},
-            {"title": "Blickpunkt Sport", "channel": "BR"}
-        ]
-    }
-}
-
-DEFAULT_CONFIG = {
-    "language": "de",
-    "media_root": os.environ.get("MEDIA_ROOT", "/media"),
-    "base_url": os.environ.get("BASE_URL", "http://localhost:8082"),
-    "jellyfin_url": os.environ.get("JELLYFIN_URL", "http://localhost:8096"),
-    "jellyfin_api_key": os.environ.get("JELLYFIN_API_KEY", ""),
-    "default_mode": "strm",
-    "catalog_mode": "strm",
-    "use_proxy_in_strm": False,
-    "auto_cleanup_expired": True,
-    "sync_interval_hours": 12,
-    "catalog_enabled": True,
-    "catalog_active_presets": ["filme", "krimi", "doku", "satire", "kochen", "kinder"],
-    "catalog_custom_shows": [],
-    "catalog_max_episodes_per_show": 10,
-    "catalog_auto_sync": True
-}
+os.makedirs(CONFIG_DIR, exist_ok=True)
+os.makedirs(RECORDINGS_DIR, exist_ok=True)
 
 
-def t(key: str, lang: str = "de") -> str:
-    lang_dict = TRANSLATIONS.get(lang, TRANSLATIONS["de"])
-    return lang_dict.get(key, TRANSLATIONS["de"].get(key, key))
-
-
-@app.middleware("http")
-async def allow_iframe_middleware(request: Request, call_next):
-    response = await call_next(request)
-    response.headers["Content-Security-Policy"] = "frame-ancestors *"
-    if "X-Frame-Options" in response.headers:
-        del response.headers["X-Frame-Options"]
-    return response
-
-
-def run_tracked_cmd(cmd: List[str], timeout: int = 600) -> subprocess.CompletedProcess:
-    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    with procs_lock:
-        active_procs.append(p)
+def load_or_create_secret_key():
+    """SECRET_KEY aus Umgebung, sonst einmalig zufaellig erzeugen und in /config speichern."""
+    env_key = os.environ.get("SECRET_KEY", "").strip()
+    if env_key:
+        return env_key
+    key_file = os.path.join(CONFIG_DIR, "secret.key")
     try:
-        stdout, stderr = p.communicate(timeout=timeout)
-        return subprocess.CompletedProcess(cmd, p.returncode, stdout, stderr)
-    except subprocess.TimeoutExpired:
-        p.kill()
-        raise
-    finally:
-        with procs_lock:
-            if p in active_procs:
-                active_procs.remove(p)
+        with open(key_file, encoding="utf-8") as f:
+            key = f.read().strip()
+        if key:
+            return key
+    except OSError:
+        pass
+    key = uuid.uuid4().hex + uuid.uuid4().hex
+    try:
+        with open(key_file, "w", encoding="utf-8") as f:
+            f.write(key)
+        os.chmod(key_file, 0o600)
+    except OSError:
+        pass
+    return key
 
 
-def normalize_title(show_title: str, ep_title: str) -> str:
-    t_val = ep_title or ''
-    t_val = re.sub(r'[\(\[\{]\s*(?:hörfassung|audiodeskription|ad|dgs|gebärdensprache|barrierefrei|untertitel|ov|omdu|originalversion)\s*[\)\]\}]', '', t_val, flags=re.IGNORECASE)
-    s_esc = re.escape(show_title.strip())
-    t_val = re.sub(r'^' + s_esc + r'(?:\s*[\(\[]?\d+[\)\]]?)?\s*[:\-\|]\s*', '', t_val, flags=re.IGNORECASE)
-    t_val = re.sub(r'^(?:zdf|ard|ndr|wdr|mdr|swr|br|hr|rbb|arte|3sat)\s*besseresser\s*[:\-\|]\s*', '', t_val, flags=re.IGNORECASE)
-    t_val = re.sub(r'^besseresser\s*[:\-\|]\s*', '', t_val, flags=re.IGNORECASE)
-    t_val = re.sub(r'^(?:folge|episode|s\d+\s*e\d+)\s*[:\-\|\s]?\s*\d*\s*[:\-\|]?\s*', '', t_val, flags=re.IGNORECASE)
-    t_val = re.sub(r'^\(\d+\)\s*[:\-\|]?\s*', '', t_val, flags=re.IGNORECASE)
-    t_val = re.sub(r'[\s\(]+(?:vom\s+)?\d{1,2}\.\d{1,2}\.\d{2,4}[\)]?', '', t_val, flags=re.IGNORECASE)
-    t_val = re.sub(r'\s+', ' ', t_val).strip(' -:.,')
-    return t_val.lower() or (ep_title or '').lower().strip()
+app.secret_key = load_or_create_secret_key()
+
+USERS_FILE = os.path.join(CONFIG_DIR, "users.json")
+CAMERAS_FILE = os.path.join(CONFIG_DIR, "cameras.json")
+SETTINGS_FILE = os.path.join(CONFIG_DIR, "settings.json")
+
+config_lock = threading.Lock()
+workers_lock = threading.Lock()
+camera_workers = {}
+
+update_cache = {
+    "last_checked": 0,
+    "latest_version": APP_VERSION,
+    "update_available": False,
+    "repo_url": f"https://github.com/{GITHUB_REPO}"
+}
 
 
-def clean_display_title(show_title: str, ep_title: str) -> str:
-    t_val = (ep_title or '').strip()
-    t_val = re.sub(r'[\(\[\{]\s*(?:hörfassung|audiodeskription|ad|dgs|gebärdensprache|barrierefrei|untertitel|ov|omdu|originalversion)\s*[\)\]\}]', '', t_val, flags=re.IGNORECASE)
-    s_esc = re.escape(show_title.strip())
-    t_val = re.sub(r'^' + s_esc + r'(?:\s*[\(\[]?\d+[\)\]]?)?\s*[:\-\|]\s*', '', t_val, flags=re.IGNORECASE)
-    t_val = re.sub(r'^(?:zdf|ard|ndr|wdr|mdr|swr|br|hr|rbb|arte|3sat)\s*besseresser\s*[:\-\|]\s*', '', t_val, flags=re.IGNORECASE)
-    t_val = re.sub(r'^besseresser\s*[:\-\|]\s*', '', t_val, flags=re.IGNORECASE)
-    t_val = re.sub(r'^(?:folge|episode|s\d+\s*e\d+)\s*[:\-\|\s]?\s*\d*\s*[:\-\|]?\s*', '', t_val, flags=re.IGNORECASE)
-    t_val = re.sub(r'^\(\d+\)\s*[:\-\|]?\s*', '', t_val, flags=re.IGNORECASE)
-    t_val = re.sub(r'[\s\(]+(?:vom\s+)?\d{1,2}\.\d{1,2}\.\d{2,4}[\)]?', '', t_val, flags=re.IGNORECASE)
-    t_val = re.sub(r'\s+', ' ', t_val).strip(' -:.,')
-    return t_val or (ep_title or 'Unbenannt').strip()
+# ==============================================================================
+# UPDATE-CHECK GEGEN GITHUB
+# ==============================================================================
+
+def parse_version_tuple(v_str):
+    cleaned = re.sub(r"[^0-9.]", "", str(v_str or ""))
+    parts = [int(p) for p in cleaned.split(".") if p.isdigit()]
+    return tuple(parts) if parts else (0, 0, 0)
 
 
-def is_accessibility_version(item: dict) -> bool:
-    t_text = (item.get("title") or "") + " " + (item.get("description") or "")
-    return bool(re.search(r'hörfassung|audiodeskription|gebärdensprache|\bdgs\b', t_text, re.IGNORECASE))
+def check_for_updates(force=False):
+    now = time.time()
+    if not force and (now - update_cache["last_checked"] < 900):
+        return update_cache
 
+    settings = load_json(SETTINGS_FILE, {})
+    repo = (settings.get("github_repo") or GITHUB_REPO).strip()
+    remote_version = None
 
-def load_config() -> dict:
-    cfg = DEFAULT_CONFIG.copy()
-    if CONFIG_FILE.exists():
+    try:
+        raw_url = f"https://raw.githubusercontent.com/{repo}/main/server.py"
+        resp = requests.get(raw_url, timeout=3.5, headers={"Cache-Control": "no-cache"})
+        if resp.status_code == 200:
+            match = re.search(r'APP_VERSION\s*=\s*["\']([^"\']+)["\']', resp.text)
+            if match:
+                remote_version = match.group(1).strip()
+    except Exception:
+        pass
+
+    if not remote_version:
         try:
-            cfg.update(json.loads(CONFIG_FILE.read_text(encoding="utf-8")))
+            api_url = f"https://api.github.com/repos/{repo}/releases/latest"
+            resp = requests.get(api_url, timeout=3.5)
+            if resp.status_code == 200:
+                tag = resp.json().get("tag_name")
+                if tag:
+                    remote_version = tag.strip()
         except Exception:
             pass
-    if not cfg.get("language") or cfg.get("language") not in ("en", "de"):
-        cfg["language"] = "de"
-    if os.environ.get("BASE_URL"):
-        cfg["base_url"] = os.environ.get("BASE_URL")
-    if os.environ.get("JELLYFIN_URL"):
-        cfg["jellyfin_url"] = os.environ.get("JELLYFIN_URL")
-    if os.environ.get("JELLYFIN_API_KEY"):
-        cfg["jellyfin_api_key"] = os.environ.get("JELLYFIN_API_KEY")
-    return cfg
+
+    if remote_version:
+        is_newer = parse_version_tuple(remote_version) > parse_version_tuple(APP_VERSION)
+        update_cache["latest_version"] = remote_version
+        update_cache["update_available"] = is_newer
+    else:
+        update_cache["latest_version"] = APP_VERSION
+        update_cache["update_available"] = False
+
+    update_cache["last_checked"] = now
+    update_cache["repo_url"] = f"https://github.com/{repo}"
+    return update_cache
 
 
-def save_config(cfg: dict):
-    with state_lock:
-        CONFIG_FILE.write_text(json.dumps(cfg, indent=2, ensure_ascii=False), encoding="utf-8")
+# ==============================================================================
+# KONFIGURATION & PERSISTENZ (ÜBERSCHREIBT NIEMALS VORHANDENE DATEIEN)
+# ==============================================================================
 
-
-def load_state() -> dict:
-    state = {"entries": {}, "subscriptions": {}}
-    if STATE_FILE.exists():
+def load_json(path, default):
+    with config_lock:
+        if not os.path.exists(path):
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(default, f, indent=4, ensure_ascii=False)
+            return default
         try:
-            state = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+            with open(path, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception as e:
+            print(f"[Config] Warnung beim Lesen von {path}: {e}")
+            return default
+
+
+def save_json(path, data):
+    with config_lock:
+        temp_path = path + ".tmp"
+        with open(temp_path, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=4, ensure_ascii=False)
+        os.replace(temp_path, path)
+
+
+def init_configs():
+    # Nur anlegen, wenn die Datei noch überhaupt nicht existiert
+    if not os.path.exists(USERS_FILE):
+        default_users = {
+            "admin": {
+                "password_hash": generate_password_hash("admin"),
+                "role": "admin",
+                "created_at": datetime.datetime.now().isoformat()
+            }
+        }
+        save_json(USERS_FILE, default_users)
+
+    if not os.path.exists(CAMERAS_FILE):
+        save_json(CAMERAS_FILE, [])
+
+    default_settings = {
+        "language": "de",
+        "recording_interval": 15,
+        "retention_days": 7,
+        "motion_post_buffer": 15,
+        "ntfy_url": "",
+        "ha_webhook_url": "",
+        "alert_cooldown": 60,
+        "github_repo": GITHUB_REPO
+    }
+    if not os.path.exists(SETTINGS_FILE):
+        save_json(SETTINGS_FILE, default_settings)
+    else:
+        current_settings = load_json(SETTINGS_FILE, default_settings)
+        changed = False
+        for k, v in default_settings.items():
+            if k not in current_settings:
+                current_settings[k] = v
+                changed = True
+        if changed:
+            save_json(SETTINGS_FILE, current_settings)
+
+
+init_configs()
+
+
+def ensure_daily_folders():
+    now = datetime.datetime.now()
+    for delta in (0, 1):
+        day_str = (now + datetime.timedelta(days=delta)).strftime("%Y-%m-%d")
+        day_path = os.path.join(RECORDINGS_DIR, day_str)
+        os.makedirs(day_path, exist_ok=True)
+
+
+EVENT_LOCK = threading.Lock()
+TRANSCODE_SEM = threading.Semaphore(1)
+CLIP_SEM = threading.Semaphore(2)
+DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def log_event(cam_id, cam_name, ev_type, ts=None, extra=None):
+    """Schreibt Ereignisse (motion_start/_end, offline_start/_end) in <tag>/events.jsonl."""
+    when = datetime.datetime.fromtimestamp(ts) if ts else datetime.datetime.now()
+    day = os.path.join(RECORDINGS_DIR, when.strftime("%Y-%m-%d"))
+    try:
+        os.makedirs(day, exist_ok=True)
+        line = json.dumps({"ts": when.timestamp(), "cam_id": cam_id, "cam": cam_name, "type": ev_type, **(extra or {})})
+        with EVENT_LOCK:
+            with open(os.path.join(day, "events.jsonl"), "a", encoding="utf-8") as f:
+                f.write(line + "\n")
+    except Exception as e:
+        print(f"[Events] Fehler: {e}")
+
+
+def load_events(date_str):
+    path = os.path.join(RECORDINGS_DIR, date_str, "events.jsonl")
+    midnight = datetime.datetime.strptime(date_str, "%Y-%m-%d").timestamp()
+    now_sec = (time.time() - midnight) if date_str == datetime.date.today().isoformat() else 86400.0
+    opened, snaps, out = {}, {}, []
+
+    def make(key, start, end):
+        ev = {"cam_id": key[0], "type": key[1], "start": start, "end": end}
+        if snaps.get(key):
+            ev["snap"] = snaps[key]
+        return ev
+
+    if os.path.isfile(path):
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                try:
+                    e = json.loads(line)
+                    kind, _, edge = e["type"].rpartition("_")
+                    sec = max(0.0, min(86400.0, float(e["ts"]) - midnight))
+                except (ValueError, KeyError):
+                    continue
+                key = (e.get("cam_id"), kind)
+                if edge == "start":
+                    if key in opened:  # alter Start ohne Ende (z.B. Neustart)
+                        out.append(make(key, opened[key], opened[key] + 1))
+                    opened[key] = sec
+                    snaps[key] = e.get("snap")
+                elif edge == "end" and key in opened:
+                    start = opened.pop(key)
+                    out.append(make(key, start, max(sec, start + 1)))
+    for key, start in opened.items():
+        w = camera_workers.get(key[0])
+        live = bool(w and w.evt_open.get(key[1]))
+        out.append(make(key, start, max(start + 1, now_sec) if live else start + 1))
+    return out
+
+
+def save_snapshot(cam_id, frame):
+    """Speichert beim Start einer Bewegung ein Vorschaubild (Privatzonen sind bereits geschwaerzt)."""
+    now = datetime.datetime.now()
+    folder = os.path.join(RECORDINGS_DIR, now.strftime("%Y-%m-%d"), "snapshots")
+    name = f"{cam_id}__{now.strftime('%H-%M-%S')}.jpg"
+    try:
+        os.makedirs(folder, exist_ok=True)
+        h, w = frame.shape[:2]
+        if w > 640:
+            frame = cv2.resize(frame, (640, int(h * 640 / w)))
+        ok, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 72])
+        if ok:
+            with open(os.path.join(folder, name), "wb") as f:
+                f.write(buf.tobytes())
+            return name
+    except Exception as e:
+        print(f"[Snapshot] Fehler: {e}")
+    return None
+
+
+# ---- NAS-Backup: abgeschlossene Tage auf ein eingebundenes Laufwerk spiegeln -------------------
+BACKUP_DIR = os.environ.get("BACKUP_DIR", "").strip()
+BACKUP_KEEP_DAYS = int(os.environ.get("BACKUP_KEEP_DAYS", "0") or 0)
+BACKUP_STATE = {"last_run": None, "last_error": "", "files": 0}
+BACKUP_LOCK = threading.Lock()
+
+
+def backup_old_recordings():
+    """Kopiert alle Tage vor heute nach BACKUP_DIR (nur Neues/Geaendertes) und raeumt dort nach BACKUP_KEEP_DAYS auf."""
+    if not BACKUP_DIR:
+        return
+    if not BACKUP_LOCK.acquire(blocking=False):
+        return
+    copied = 0
+    try:
+        if not os.path.isdir(BACKUP_DIR):
+            raise OSError("Backup-Ziel nicht erreichbar")
+        today = datetime.date.today()
+        for day in sorted(d for d in os.listdir(RECORDINGS_DIR) if DATE_RE.match(d) and d < today.isoformat()):
+            src_day = os.path.join(RECORDINGS_DIR, day)
+            for root, _, files in os.walk(src_day):
+                target = os.path.normpath(os.path.join(BACKUP_DIR, day, os.path.relpath(root, src_day)))
+                os.makedirs(target, exist_ok=True)
+                for fname in files:
+                    if fname.endswith((".rec.mp4", ".part")):
+                        continue
+                    src, dst = os.path.join(root, fname), os.path.join(target, fname)
+                    st = os.stat(src)
+                    if os.path.exists(dst):
+                        ds = os.stat(dst)
+                        if ds.st_size == st.st_size and ds.st_mtime >= st.st_mtime - 2:
+                            continue
+                    shutil.copy2(src, dst + ".part")   # erst .part, dann umbenennen: kein halbes File im Backup
+                    os.replace(dst + ".part", dst)
+                    copied += 1
+        if BACKUP_KEEP_DAYS > 0:
+            limit = (today - datetime.timedelta(days=BACKUP_KEEP_DAYS)).isoformat()
+            for day in os.listdir(BACKUP_DIR):
+                if DATE_RE.match(day) and day < limit:
+                    shutil.rmtree(os.path.join(BACKUP_DIR, day), ignore_errors=True)
+        BACKUP_STATE.update(last_run=time.time(), last_error="", files=copied)
+    except Exception as e:
+        BACKUP_STATE.update(last_run=time.time(), last_error=str(e)[:200], files=copied)
+        print(f"[Backup] Fehler: {e}")
+    finally:
+        BACKUP_LOCK.release()
+
+
+# ---- MQTT (ohne Zusatzpaket): Bewegung und Online-Status, z.B. fuer Home Assistant -------------
+MQTT_HOST = os.environ.get("MQTT_HOST", "").strip()
+MQTT_PORT = int(os.environ.get("MQTT_PORT", "1883") or 1883)
+MQTT_USER = os.environ.get("MQTT_USER", "")
+MQTT_PASSWORD = os.environ.get("MQTT_PASSWORD", "")
+MQTT_PREFIX = os.environ.get("MQTT_PREFIX", "opencam").strip("/") or "opencam"
+_mqtt_queue = queue.Queue(maxsize=200)
+
+
+def _mqtt_str(text):
+    raw = text.encode("utf-8")
+    return len(raw).to_bytes(2, "big") + raw
+
+
+def _mqtt_packet(first_byte, body):
+    n, length = len(body), bytearray()
+    while True:
+        digit, n = n % 128, n // 128
+        length.append(digit | (0x80 if n else 0))
+        if not n:
+            break
+    return bytes([first_byte]) + bytes(length) + body
+
+
+def _mqtt_send(topic, payload, retain):
+    flags = 0x02 | (0x80 if MQTT_USER else 0) | (0x40 if MQTT_USER and MQTT_PASSWORD else 0)
+    connect = _mqtt_str("MQTT") + bytes([4, flags]) + (30).to_bytes(2, "big") + _mqtt_str("opencam-" + uuid.uuid4().hex[:8])
+    if MQTT_USER:
+        connect += _mqtt_str(MQTT_USER)
+    if MQTT_USER and MQTT_PASSWORD:
+        connect += _mqtt_str(MQTT_PASSWORD)
+    with socket.create_connection((MQTT_HOST, MQTT_PORT), timeout=5) as sock:
+        sock.sendall(_mqtt_packet(0x10, connect))
+        ack = sock.recv(4)
+        if len(ack) < 4 or ack[0] != 0x20 or ack[3] != 0:
+            raise OSError("MQTT-Verbindung abgelehnt")
+        sock.sendall(_mqtt_packet(0x30 | (1 if retain else 0), _mqtt_str(topic) + payload.encode("utf-8")))
+        sock.sendall(b"\xe0\x00")   # DISCONNECT
+
+
+def _mqtt_worker():
+    while True:
+        topic, payload, retain = _mqtt_queue.get()
+        try:
+            _mqtt_send(topic, payload, retain)
+        except Exception as e:
+            print(f"[MQTT] Fehler: {e}")
+
+
+def mqtt_publish(topic, payload, retain=True):
+    if MQTT_HOST:
+        try:
+            _mqtt_queue.put_nowait((topic, str(payload), retain))
+        except queue.Full:
+            pass
+
+
+if MQTT_HOST:
+    threading.Thread(target=_mqtt_worker, daemon=True).start()
+
+
+def finalize_recording(rec_path):
+    """Wandelt die mp4v-Rohdatei in browserfaehiges H.264 (faststart) um."""
+    final = rec_path[:-len(".rec.mp4")] + ".mp4"
+    part = final + ".part"
+    with TRANSCODE_SEM:
+        try:
+            if not os.path.isfile(rec_path):
+                return
+            st = os.stat(rec_path)
+            cmd = ["ffmpeg", "-nostdin", "-loglevel", "error", "-y", "-i", rec_path,
+                   "-c:v", "copy",
+                   "-an", "-movflags", "+faststart", "-f", "mp4", part]
+            res = subprocess.run(cmd, capture_output=True, timeout=4 * 3600)
+            if res.returncode == 0 and os.path.getsize(part) > 1024:
+                os.utime(part, (st.st_atime, st.st_mtime))  # Endzeit bleibt erhalten
+                os.replace(part, final)
+                os.remove(rec_path)
+                return
+            print(f"[Transcode] ffmpeg Fehler: {res.stderr.decode(errors='ignore')[:300]}")
+        except Exception as e:
+            print(f"[Transcode] Fehler: {e}")
+        try:  # Fallback: Rohdatei behalten, falls sie lesbar ist
+            if os.path.exists(part):
+                os.remove(part)
+            cap = cv2.VideoCapture(rec_path)
+            valid = cap.isOpened() and cap.get(cv2.CAP_PROP_FRAME_COUNT) > 0
+            cap.release()
+            if valid:
+                os.replace(rec_path, final)
+            else:
+                os.remove(rec_path)
+        except Exception as e:
+            print(f"[Transcode] Fallback-Fehler: {e}")
+
+
+def find_leftovers():
+    found = []
+    try:
+        for day in os.listdir(RECORDINGS_DIR):
+            d = os.path.join(RECORDINGS_DIR, day)
+            if DATE_RE.match(day) and os.path.isdir(d):
+                for root, _, files in os.walk(d):
+                    found += [os.path.join(root, f) for f in files if f.endswith(".rec.mp4")]
+    except Exception as e:
+        print(f"[Recovery] Fehler: {e}")
+    return found
+
+
+def parse_clock(value, default, is_end=False):
+    try:
+        p = [int(x) for x in value.strip().split(":")]
+        return p[0] * 3600 + p[1] * 60 + (p[2] if len(p) > 2 else (59 if is_end else 0))
+    except Exception:
+        return default
+
+
+def camera_folder(day_dir, cam_id, name):
+    """Unterordner pro Kamera: <Name>_<ID>. Bleibt auch nach Umbenennen der Kamera derselbe (Suche ueber die ID)."""
+    cid = re.sub(r"[^a-zA-Z0-9_-]", "_", str(cam_id))
+    try:
+        for d in sorted(os.listdir(day_dir)):
+            if d.endswith("_" + cid) and os.path.isdir(os.path.join(day_dir, d)):
+                return d
+    except OSError:
+        pass
+    base = re.sub(r"_+", "_", re.sub(r"[^a-zA-Z0-9_-]", "_", name or "Cam")).strip("_") or "Cam"
+    return f"{base}_{cid}"
+
+
+def iter_rec_files(day_dir):
+    """(Unterordner, Dateiname) aller Dateien eines Tages: Kamera-Ordner und alte flache Ablage (Unterordner '')."""
+    out = []
+    try:
+        entries = os.listdir(day_dir)
+    except OSError:
+        return out
+    for e in entries:
+        p = os.path.join(day_dir, e)
+        if os.path.isdir(p):
+            if e == "snapshots":
+                continue
+            try:
+                out += [(e, f) for f in os.listdir(p)]
+            except OSError:
+                pass
+        else:
+            out.append(("", e))
+    return out
+
+
+def find_rec_file(date_str, filename):
+    """Pfad einer Aufnahme (Kamera-Ordner oder alte flache Ablage) oder None."""
+    day_dir = os.path.join(RECORDINGS_DIR, date_str)
+    p = os.path.join(day_dir, filename)
+    if os.path.isfile(p):
+        return p
+    try:
+        for d in os.listdir(day_dir):
+            p = os.path.join(day_dir, d, filename)
+            if d != "snapshots" and os.path.isfile(p):
+                return p
+    except OSError:
+        pass
+    return None
+
+
+def organize_legacy_recordings():
+    """Einmalig: fertige Aufnahmen aus der alten flachen Ablage in Kamera-Ordner verschieben."""
+    try:
+        for day in os.listdir(RECORDINGS_DIR):
+            day_dir = os.path.join(RECORDINGS_DIR, day)
+            if not (DATE_RE.match(day) and os.path.isdir(day_dir)):
+                continue
+            for sub, fname in iter_rec_files(day_dir):
+                if sub or not fname.endswith(".mp4") or fname.endswith(".rec.mp4"):
+                    continue
+                parsed = parse_rec_name(fname[:-4])
+                if not parsed:
+                    continue
+                dst_dir = os.path.join(day_dir, camera_folder(day_dir, parsed[0], parsed[1]))
+                os.makedirs(dst_dir, exist_ok=True)
+                os.replace(os.path.join(day_dir, fname), os.path.join(dst_dir, fname))
+    except Exception as e:
+        print(f"[Archiv] Sortieren nach Kamera: {e}")
+
+
+def parse_rec_name(base):
+    """<cam_id>__<Name>__<HH-MM-SS>__<TAG>: Uhrzeit/Tag von rechts lesen, da der Kameraname selbst '__' enthalten kann
+    (z.B. 'TP-Link Tapo Camera (192.168.1.5)')."""
+    m = re.search(r"(\d{2})-(\d{2})-(\d{2})__([A-Za-z0-9]+)$", base)
+    if not m:
+        return None
+    cam_id, sep, name = base[:m.start()].partition("__")
+    if not sep or not cam_id:
+        return None
+    return cam_id, name.strip("_"), int(m.group(1)) * 3600 + int(m.group(2)) * 60 + int(m.group(3)), m.group(4)
+
+
+def list_recordings(date_str, cam_filter="", from_sec=0, to_sec=86400):
+    """Aufnahmen eines Tages (aufsteigend). Filter = zeitliche Ueberlappung, nicht nur Startzeit."""
+    day_dir = os.path.join(RECORDINGS_DIR, date_str)
+    if not os.path.isdir(day_dir):
+        return []
+    midnight = datetime.datetime.strptime(date_str, "%Y-%m-%d").timestamp()
+    active = {w.current_filepath for w in list(camera_workers.values()) if w.current_filepath}
+    files = iter_rec_files(day_dir)
+    names = set(files)
+    out = []
+    for sub, fname in files:
+        if not fname.endswith(".mp4"):
+            continue
+        raw = fname.endswith(".rec.mp4")
+        base = fname[:-8] if raw else fname[:-4]
+        if raw and (sub, base + ".mp4") in names:
+            continue
+        parsed = parse_rec_name(base)
+        if not parsed:
+            continue
+        try:
+            fpath = os.path.join(day_dir, sub, fname)
+            st = os.stat(fpath)
+        except OSError:
+            continue
+        rec_cam, rec_name, start, rec_tag = parsed
+        status = ("recording" if fpath in active else "processing") if raw else "ready"
+        end = (time.time() if status == "recording" else st.st_mtime) - midnight
+        end = max(start + 1, min(86400.0, end))
+        if cam_filter and rec_cam != cam_filter:
+            continue
+        if not (start < to_sec and end > from_sec):
+            continue
+        out.append({
+            "date": date_str, "filename": fname, "dir": sub, "camera_id": rec_cam,
+            "camera_name": rec_name.replace("_", " "), "mode": rec_tag,
+            "size_mb": round(st.st_size / (1024 * 1024), 2),
+            "start_sec": start, "end_sec": round(end, 1), "status": status,
+        })
+    out.sort(key=lambda r: r["start_sec"])
+    return out
+
+
+def dir_size(path):
+    total = 0
+    for root, _, files in os.walk(path):
+        for f in files:
+            try:
+                total += os.path.getsize(os.path.join(root, f))
+            except OSError:
+                pass
+    return total
+
+
+def cleanup_old_recordings():
+    """Loescht nach Alter (retention_days) und danach die aeltesten Tage, bis das GB-Limit eingehalten ist."""
+    if BACKUP_DIR:
+        threading.Thread(target=backup_old_recordings, daemon=True).start()
+    _cleanup_by_age()
+    try:
+        settings = load_json(SETTINGS_FILE, {})
+        cap_gb = float(settings.get("max_storage_gb") or os.environ.get("MAX_STORAGE_GB") or 0)
+        if cap_gb <= 0:
+            return
+        today = datetime.date.today().isoformat()
+        total = dir_size(RECORDINGS_DIR)
+        for day in sorted(d for d in os.listdir(RECORDINGS_DIR) if DATE_RE.match(d) and d < today):
+            if total <= cap_gb * 1024 ** 3:
+                break
+            p = os.path.join(RECORDINGS_DIR, day)
+            size = dir_size(p)
+            shutil.rmtree(p, ignore_errors=True)
+            total -= size
+            print(f"[Cleanup] Speicherlimit: {day} geloescht")
+    except Exception as e:
+        print(f"[Cleanup] Limit-Fehler: {e}")
+
+
+def _cleanup_by_age():
+    settings = load_json(SETTINGS_FILE, {})
+    retention_days = int(settings.get("retention_days", 7))
+    if retention_days <= 0:
+        return
+    cutoff = datetime.date.today() - datetime.timedelta(days=retention_days)
+    try:
+        for entry in os.listdir(RECORDINGS_DIR):
+            entry_path = os.path.join(RECORDINGS_DIR, entry)
+            if os.path.isdir(entry_path) and re.match(r"^\d{4}-\d{2}-\d{2}$", entry):
+                try:
+                    folder_date = datetime.datetime.strptime(entry, "%Y-%m-%d").date()
+                    if folder_date < cutoff:
+                        shutil.rmtree(entry_path, ignore_errors=True)
+                except ValueError:
+                    pass
+    except Exception as e:
+        print(f"[Cleanup] Fehler: {e}")
+
+
+# ==============================================================================
+# BENACHRICHTIGUNGEN (NTFY.SH & HOME ASSISTANT WEBHOOK)
+# ==============================================================================
+
+def trigger_motion_alert(cam_name, cam_id):
+    settings = load_json(SETTINGS_FILE, {})
+    ntfy_url = settings.get("ntfy_url", "").strip()
+    ha_url = settings.get("ha_webhook_url", "").strip()
+    timestamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+    if ntfy_url:
+        try:
+            requests.post(
+                ntfy_url,
+                data=f"Bewegung erkannt: {cam_name} ({timestamp})".encode("utf-8"),
+                headers={"Title": f"OpenCam Alert: {cam_name}", "Priority": "high"},
+                timeout=4
+            )
+        except Exception as e:
+            print(f"[Alert] ntfy Fehler: {e}")
+
+    if ha_url:
+        try:
+            requests.post(
+                ha_url,
+                json={"camera_id": cam_id, "camera_name": cam_name, "event": "motion", "timestamp": timestamp},
+                timeout=4
+            )
+        except Exception as e:
+            print(f"[Alert] Home Assistant Webhook Fehler: {e}")
+
+
+# ==============================================================================
+# SINGLE RTSP CONNECTION WORKER (LIVE + MOTION + 24/7 + WATCHDOG)
+# ==============================================================================
+
+class LiveMp4Writer:
+    """Ersatz fuer cv2.VideoWriter: schreibt ueber ffmpeg ein fragmentiertes MP4 (MPEG-4, wie bisher),
+    das schon WAEHREND der Aufnahme lesbar ist (Live-Archiv). Gleiche Schnittstelle wie cv2.VideoWriter.
+    Faellt ffmpeg aus, wird der Grund geloggt und mit dem alten OpenCV-Writer weitergeschrieben."""
+
+    def __init__(self, path, fps, w, h, rtsp_url=""):
+        self.path, self.fps, self.w, self.h, self.direct = path, fps, w, h, bool(rtsp_url)
+        self.proc, self.cv, self.err = None, None, None
+        try:
+            self.err = tempfile.TemporaryFile()
+            cmd = (["ffmpeg", "-nostdin", "-loglevel", "error", "-y", "-rtsp_transport", "tcp", "-i", rtsp_url,
+                    "-c:v", "copy", "-an", "-movflags", "+frag_keyframe+empty_moov+default_base_moof", "-flush_packets", "1", "-f", "mp4", path]
+                   if self.direct else
+                   ["ffmpeg", "-nostdin", "-loglevel", "error", "-y", "-f", "rawvideo", "-pix_fmt", "bgr24", "-s", f"{w}x{h}", "-framerate", f"{fps:.3f}", "-i", "-",
+                    "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "26", "-g", "15", "-pix_fmt", "yuv420p", "-an",
+                    "-movflags", "+frag_keyframe+empty_moov+default_base_moof", "-flush_packets", "1", "-f", "mp4", path])
+            self.proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL if self.direct else subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=self.err)
+        except Exception as e:
+            print(f"[Recorder] ffmpeg konnte nicht gestartet werden: {e}")
+            self.proc = None
+
+    def _fallback(self):
+        """ffmpeg-Writer ausgefallen -> Fehler loggen, OpenCV-Writer (ohne Live-Lesbarkeit) verwenden."""
+        if self.cv is not None:
+            return
+        reason = ""
+        try:
+            self.err.seek(0)
+            reason = self.err.read().decode(errors="ignore")[-300:].strip()
         except Exception:
-            state = {"entries": {}, "subscriptions": {}}
+            pass
+        print(f"[Recorder] ffmpeg-Writer ausgefallen ({reason or 'unbekannt'}) -> OpenCV-Fallback fuer {os.path.basename(self.path)}")
+        self.proc = None
+        self.cv = cv2.VideoWriter(self.path, cv2.VideoWriter_fourcc(*"mp4v"), self.fps, (self.w, self.h))
 
-    entries = state.get("entries", {})
-    cleaned_entries = {}
-    changed = False
+    def isOpened(self):
+        if self.cv is not None:
+            return self.cv.isOpened()
+        return self.proc is not None and self.proc.poll() is None
 
-    for eid, ent in entries.items():
-        f_path = Path(ent.get("file_path", ""))
-        b_path = Path(ent.get("base_path", ""))
-        file_exists = (f_path.exists() and f_path.is_file()) or b_path.with_suffix(".strm").exists() or b_path.with_suffix(".mp4").exists()
-        if not file_exists:
-            changed = True
+    def write(self, frame):
+        if getattr(self, 'direct', False):
+            return
+        if frame.shape[1] != self.w or frame.shape[0] != self.h:
+            return
+        if self.cv is None and (self.proc is None or self.proc.poll() is not None):
+            self._fallback()
+        if self.cv is not None:
+            self.cv.write(frame)
+            return
+        try:
+            self.proc.stdin.write(frame.tobytes())
+        except Exception:
+            pass
+
+    def release(self):
+        if self.cv is not None:
+            self.cv.release()
+            self.cv = None
+        if self.proc is not None:
+            try:
+                self.proc.terminate() if getattr(self, 'direct', False) else self.proc.stdin.close()
+            except Exception:
+                pass
+            try:
+                self.proc.wait(timeout=30)
+            except Exception:
+                self.proc.kill()
+            self.proc = None
+        try:
+            if self.err:
+                self.err.close()
+        except Exception:
+            pass
+
+
+class CameraStreamWorker:
+    def __init__(self, cam_config):
+        self.config = cam_config
+        self.cam_id = cam_config["id"]
+        self.running = True
+        self.lock = threading.Lock()
+        self.latest_jpeg = None
+        self.hd_jpeg = None
+        self.hd_proc = None
+        self.last_view_time = 0.0
+        self.latest_raw_shape = (720, 1280)
+        self.last_frame_time = time.time()
+        self.connected = False
+        self.motion_detected = False
+        self.last_motion_time = 0
+        self.last_alert_time = 0
+
+        self.writer = None
+        self.current_rec_start = 0
+        self.current_rec_date = ""
+        self.current_rec_mode = ""
+        self.current_filepath = ""
+        self.evt_open = {"motion": False, "offline": False}
+        self.offline_since = 0
+
+        self.thread = threading.Thread(target=self._run_loop, daemon=True)
+        self.thread.start()
+
+    def _event(self, kind, active, ts=None, frame=None):
+        if self.evt_open[kind] == active:
+            return
+        self.evt_open[kind] = active
+        name = self.config.get("name", "Camera")
+        extra = {}
+        if kind == "motion" and active and frame is not None:
+            snap = save_snapshot(self.cam_id, frame)
+            if snap:
+                extra["snap"] = snap
+        log_event(self.cam_id, name, f"{kind}_{'start' if active else 'end'}", ts, extra)
+        topic = f"{MQTT_PREFIX}/{re.sub(r'[^a-zA-Z0-9_-]', '_', name)}"
+        if kind == "motion":
+            mqtt_publish(f"{topic}/motion", "ON" if active else "OFF")
+        elif kind == "offline":
+            mqtt_publish(f"{topic}/online", "OFF" if active else "ON")
+
+    def _close_events(self):
+        for kind in ("motion", "offline"):
+            self._event(kind, False)
+
+    def update_config(self, new_config):
+        with self.lock:
+            rtsp_changed = self.config.get("rtsp_url") != new_config.get("rtsp_url")
+            self.config = new_config
+            if rtsp_changed:
+                self.last_frame_time = 0
+
+    def stop(self):
+        self.running = False
+        self._close_writer()
+        self._close_events()
+
+    def _hd_live(self, url):
+        try:
+            proc = subprocess.Popen(["ffmpeg", "-nostdin", "-loglevel", "error", "-rtsp_transport", "tcp", "-i", url, "-vf", "fps=8", "-q:v", "3", "-f", "image2pipe", "-vcodec", "mjpeg", "-"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            self.hd_proc = proc
+            buf = bytearray()
+            while self.running and (time.time() - self.last_view_time < 4.0):
+                c = proc.stdout.read(16384)
+                if not c: break
+                buf.extend(c)
+                a, b = buf.find(b"\xff\xd8"), buf.find(b"\xff\xd9")
+                if a != -1 and b > a:
+                    with self.lock: self.hd_jpeg = bytes(buf[a:b+2])
+                    del buf[:b+2]
+        except Exception: pass
+        finally:
+            if self.hd_proc: self.hd_proc.kill()
+            self.hd_proc = None
+            with self.lock: self.hd_jpeg = None
+
+    def get_jpeg(self):
+        self.last_view_time = time.time()
+        u = self.config.get("rtsp_url", "").strip()
+        if u and not self.config.get("privacy_zones") and self.hd_proc is None:
+            threading.Thread(target=self._hd_live, args=(u,), daemon=True).start()
+        with self.lock:
+            if self.hd_jpeg is not None: return self.hd_jpeg
+            if self.latest_jpeg is not None: return self.latest_jpeg
+        return self._generate_placeholder_jpeg("Verbinde Kamera...")
+
+    def _generate_placeholder_jpeg(self, text):
+        img = np.zeros((480, 854, 3), dtype=np.uint8)
+        img[:] = (22, 24, 29)
+        cv2.putText(img, self.config.get("name", "Camera"), (30, 60),
+                    cv2.FONT_HERSHEY_SIMPLEX, 1.0, (220, 220, 220), 2)
+        cv2.putText(img, text, (30, 240),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.8, (140, 150, 165), 2)
+        ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        cv2.putText(img, ts, (30, 440),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, (100, 110, 120), 1)
+        ok, buf = cv2.imencode(".jpg", img, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
+        return buf.tobytes() if ok else b""
+
+    def _apply_privacy_zones(self, frame, privacy_zones):
+        if not privacy_zones:
+            return
+        h, w = frame.shape[:2]
+        for z in privacy_zones:
+            try:
+                x1 = max(0, int(float(z["x"]) * w))
+                y1 = max(0, int(float(z["y"]) * h))
+                x2 = min(w, int((float(z["x"]) + float(z["w"])) * w))
+                y2 = min(h, int((float(z["y"]) + float(z["h"])) * h))
+                cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 0, 0), -1)
+            except Exception:
+                pass
+
+    def _detect_motion(self, prev_gray, curr_gray, motion_zones, sensitivity):
+        if prev_gray is None or prev_gray.shape != curr_gray.shape:
+            return False
+        diff = cv2.absdiff(prev_gray, curr_gray)
+        _, thresh = cv2.threshold(diff, 25, 255, cv2.THRESH_BINARY)
+
+        h, w = thresh.shape[:2]
+        area = float(h * w)
+        if motion_zones:
+            mask = np.zeros((h, w), dtype=np.uint8)
+            for z in motion_zones:
+                try:
+                    x1 = max(0, int(float(z["x"]) * w))
+                    y1 = max(0, int(float(z["y"]) * h))
+                    x2 = min(w, int((float(z["x"]) + float(z["w"])) * w))
+                    y2 = min(h, int((float(z["y"]) + float(z["h"])) * h))
+                    cv2.rectangle(mask, (x1, y1), (x2, y2), 255, -1)
+                except Exception:
+                    pass
+            thresh = cv2.bitwise_and(thresh, mask)
+            area = float(max(1, cv2.countNonZero(mask)))   # Zonenflaeche, nicht das ganze Bild
+
+        changed_pixels = cv2.countNonZero(thresh)
+        total_pixels = area
+        sens = max(1, min(100, int(sensitivity or 50)))
+        required_ratio = 0.05 * ((101 - sens) / 100.0) * 0.5 + 0.0005
+        return (changed_pixels / total_pixels) >= required_ratio
+
+    def _close_writer(self):
+        if self.writer is not None:
+            try:
+                self.writer.release()
+            except Exception:
+                pass
+            self.writer = None
+            path, self.current_filepath = self.current_filepath, ""
+            if path:
+                threading.Thread(target=finalize_recording, args=(path,), daemon=True).start()
+
+    def _handle_recording(self, frame, fps):
+        settings = load_json(SETTINGS_FILE, {})
+        interval_min = int(settings.get("recording_interval", 15))
+        interval_min = max(15, min(120, interval_min))
+        interval_sec = interval_min * 60
+        post_buffer = int(settings.get("motion_post_buffer", 15))
+
+        mode = self.config.get("recording_mode", "live")
+        if mode == "live" and self.config.get("motion_zones"):
+            mode = "motion"   # Live + eingerichtete Bewegungszonen: nur bei Bewegung in den Zonen aufnehmen
+        now = time.time()
+        dt_now = datetime.datetime.now()
+        today_str = dt_now.strftime("%Y-%m-%d")
+
+        should_record = False
+        if mode == "24/7":
+            should_record = True
+        elif mode == "motion":
+            if self.motion_detected or (now - self.last_motion_time <= post_buffer):
+                should_record = True
+
+        if not should_record:
+            self._close_writer()
+            return
+
+        if (
+            self.writer is None
+            or self.current_rec_date != today_str
+            or (now - self.current_rec_start) >= interval_sec
+        ):
+            self._close_writer()
+            ensure_daily_folders()
+            day_folder = os.path.join(RECORDINGS_DIR, today_str)
+            os.makedirs(day_folder, exist_ok=True)
+
+            safe_name = re.sub(r"[^a-zA-Z0-9_-]", "_", self.config.get("name", "Cam"))
+            time_str = dt_now.strftime("%H-%M-%S")
+            tag = "MOTION" if mode == "motion" else "24x7"
+            filename = f"{self.cam_id}__{safe_name}__{time_str}__{tag}.rec.mp4"
+            cam_dir = os.path.join(day_folder, camera_folder(day_folder, self.cam_id, safe_name))
+            os.makedirs(cam_dir, exist_ok=True)
+            filepath = os.path.join(cam_dir, filename)
+
+            h, w = frame.shape[:2]
+            out_fps = max(5.0, min(30.0, float(fps if fps and fps > 0 else 15.0)))
+            self.writer = LiveMp4Writer(filepath, out_fps, w, h, rtsp_url="" if self.config.get("privacy_zones") else self.config.get("rtsp_url", "").strip())
+            self.current_rec_start = now
+            self.current_rec_date = today_str
+            self.current_rec_mode = mode
+            self.current_filepath = filepath
+
+        if self.writer is not None and self.writer.isOpened():
+            self.writer.write(frame)
+
+    def _run_loop(self):
+        cap = None
+        prev_gray = None
+        fps_estimate = 15.0
+
+        while self.running:
+            rtsp_url = self.config.get("rtsp_url", "").strip()
+            if not rtsp_url:
+                self.connected = False
+                with self.lock:
+                    self.latest_jpeg = self._generate_placeholder_jpeg("Keine RTSP-URL konfiguriert")
+                time.sleep(2)
+                continue
+
+            if cap is None or not cap.isOpened() or (time.time() - self.last_frame_time > 25.0):
+                self.connected = False
+                if not self.offline_since:
+                    self.offline_since = time.time()
+                if time.time() - self.offline_since > 10:
+                    self._event("offline", True, self.offline_since)
+                self._close_writer()
+                if cap is not None:
+                    try:
+                        cap.release()
+                    except Exception:
+                        pass
+                with self.lock:
+                    self.latest_jpeg = self._generate_placeholder_jpeg("Verbinde Stream (Watchdog)...")
+                try:
+                    u = rtsp_url[:-8]+"/stream2" if rtsp_url.endswith("/stream1") else rtsp_url; cap = cv2.VideoCapture(u, cv2.CAP_FFMPEG)
+                    cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+                except Exception:
+                    cap = None
+                if cap is None or not cap.isOpened():
+                    time.sleep(3)
+                    continue
+                self.last_frame_time = time.time()
+                prev_gray = None
+
+            ret, frame = cap.read()
+            if not ret or frame is None:
+                time.sleep(0.1)
+                continue
+
+            now = time.time()
+            self.last_frame_time = now
+            self.connected = True
+            self.offline_since = 0
+            self._event("offline", False)
+            self.latest_raw_shape = frame.shape[:2]
+
+            cam_fps = cap.get(cv2.CAP_PROP_FPS)
+            if cam_fps and 1.0 <= cam_fps <= 60.0:
+                fps_estimate = cam_fps
+
+            with self.lock:
+                privacy_zones = list(self.config.get("privacy_zones", []))
+                motion_zones = list(self.config.get("motion_zones", []))
+                sensitivity = self.config.get("motion_sensitivity", 50)
+                cam_name = self.config.get("name", "Camera")
+
+            self._apply_privacy_zones(frame, privacy_zones)
+
+            small = cv2.resize(frame, (320, 180))
+            gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+            gray = cv2.GaussianBlur(gray, (9, 9), 0)
+
+            is_moving = self._detect_motion(prev_gray, gray, motion_zones, sensitivity)
+            prev_gray = gray
+            self.motion_detected = is_moving
+
+            if is_moving:
+                self.last_motion_time = now
+                settings = load_json(SETTINGS_FILE, {})
+                cooldown = int(settings.get("alert_cooldown", 60))
+                if now - self.last_alert_time >= cooldown:
+                    self.last_alert_time = now
+                    threading.Thread(
+                        target=trigger_motion_alert,
+                        args=(cam_name, self.cam_id),
+                        daemon=True
+                    ).start()
+
+            if is_moving:
+                self._event("motion", True, frame=frame)
+            elif self.evt_open["motion"] and now - self.last_motion_time > 5:
+                self._event("motion", False)
+
+            try:
+                self._handle_recording(frame, fps_estimate)
+            except Exception as e:
+                print(f"[Recording] Fehler bei {cam_name}: {e}")
+
+            ok, buffer = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
+            if ok:
+                with self.lock:
+                    self.latest_jpeg = buffer.tobytes()
+
+        self._close_writer()
+        self._close_events()
+        if cap is not None:
+            try:
+                cap.release()
+            except Exception:
+                pass
+
+
+def sync_camera_workers():
+    cameras = load_json(CAMERAS_FILE, [])
+    active_ids = set()
+    with workers_lock:
+        for cam in cameras:
+            cid = cam["id"]
+            active_ids.add(cid)
+            if cid in camera_workers:
+                camera_workers[cid].update_config(cam)
+            else:
+                camera_workers[cid] = CameraStreamWorker(cam)
+
+        for cid in list(camera_workers.keys()):
+            if cid not in active_ids:
+                camera_workers[cid].stop()
+                del camera_workers[cid]
+
+
+def background_housekeeping():
+    while True:
+        try:
+            ensure_daily_folders()
+            cleanup_old_recordings()
+            check_for_updates(force=False)
+        except Exception as e:
+            print(f"[Housekeeping] Fehler: {e}")
+        time.sleep(900)
+
+
+print("[OpenCam] Live-Archiv aktiv (laufende Aufnahmen sind abspielbar)")
+_leftovers = find_leftovers()
+threading.Thread(target=lambda: ([finalize_recording(p) for p in _leftovers], organize_legacy_recordings()), daemon=True).start()
+sync_camera_workers()
+threading.Thread(target=background_housekeeping, daemon=True).start()
+
+
+# ==============================================================================
+# HYBRID ONVIF SCANNER (AB .2 BIS .254)
+# ==============================================================================
+
+def get_local_subnet_prefix():
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("8.8.8.8", 80))
+        ip = s.getsockname()[0]
+        s.close()
+        parts = ip.split(".")
+        if len(parts) == 4 and not ip.startswith("172.17."):
+            return f"{parts[0]}.{parts[1]}.{parts[2]}"
+    except Exception:
+        pass
+    return "192.168.178"
+
+
+def is_router_ip(ip_str):
+    parts = ip_str.strip().split(".")
+    if len(parts) != 4:
+        return True
+    try:
+        last_octet = int(parts[3])
+        return last_octet < 2 or last_octet > 254
+    except ValueError:
+        return True
+
+
+def ws_discovery_scan(timeout=2.0):
+    discovered_ips = set()
+    probe_id = str(uuid.uuid4())
+    probe_xml = f"""<?xml version="1.0" encoding="UTF-8"?>
+    <e:Envelope xmlns:e="http://www.w3.org/2003/05/soap-envelope"
+                xmlns:w="http://schemas.xmlsoap.org/ws/2004/08/addressing"
+                xmlns:d="http://schemas.xmlsoap.org/ws/2005/04/discovery"
+                xmlns:dn="http://www.onvif.org/ver10/network/wsdl">
+        <e:Header>
+            <w:MessageID>uuid:{probe_id}</w:MessageID>
+            <w:To e:mustUnderstand="true">urn:schemas-xmlsoap-org:ws:2005/04/discovery</w:To>
+            <w:Action a:mustUnderstand="true" xmlns:a="http://www.w3.org/2005/08/addressing">http://schemas.xmlsoap.org/ws/2005/04/discovery/Probe</w:Action>
+        </e:Header>
+        <e:Body>
+            <d:Probe>
+                <d:Types>dn:NetworkVideoTransmitter</d:Types>
+            </d:Probe>
+        </e:Body>
+    </e:Envelope>"""
+
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    sock.settimeout(timeout)
+    try:
+        sock.sendto(probe_xml.encode("utf-8"), ("239.255.255.250", 3702))
+        start = time.time()
+        while time.time() - start < timeout:
+            try:
+                data, addr = sock.recvfrom(65535)
+                sender_ip = addr[0]
+                if not is_router_ip(sender_ip):
+                    discovered_ips.add(sender_ip)
+                text = data.decode("utf-8", errors="ignore")
+                for match in re.findall(r"(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})", text):
+                    if not is_router_ip(match):
+                        discovered_ips.add(match)
+            except socket.timeout:
+                break
+            except Exception:
+                break
+    except Exception:
+        pass
+    finally:
+        sock.close()
+    return discovered_ips
+
+
+def probe_host_ports(ip):
+    if is_router_ip(ip):
+        return None
+
+    ports_to_check = [554, 2020, 8000, 8899, 8554]
+    open_ports = []
+    for port in ports_to_check:
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.settimeout(0.35)
+        try:
+            if s.connect_ex((ip, port)) == 0:
+                open_ports.append(port)
+        except Exception:
+            pass
+        finally:
+            s.close()
+
+    if not open_ports:
+        return None
+
+    brand = "generic"
+    onvif_port = 80
+    rtsp_path = "/stream1"
+    label = "ONVIF / RTSP Camera"
+
+    if 2020 in open_ports:
+        brand = "tapo"
+        onvif_port = 2020
+        rtsp_path = "/stream1"
+        label = "TP-Link Tapo Camera"
+    elif 8000 in open_ports:
+        brand = "hikvision"
+        onvif_port = 80
+        rtsp_path = "/Streaming/Channels/101"
+        label = "Hikvision Camera"
+    elif 8899 in open_ports:
+        brand = "onvif"
+        onvif_port = 8899
+        rtsp_path = "/live/ch0"
+        label = "ONVIF Camera"
+
+    return {
+        "ip": ip,
+        "brand": brand,
+        "name": f"{label} ({ip})",
+        "open_ports": open_ports,
+        "onvif_port": onvif_port,
+        "suggested_rtsp": f"rtsp://admin:password@{ip}:554{rtsp_path}"
+    }
+
+
+def hybrid_network_scan(subnet_prefix=None):
+    if not subnet_prefix or not re.match(r"^\d{1,3}\.\d{1,3}\.\d{1,3}$", subnet_prefix.strip()):
+        subnet_prefix = get_local_subnet_prefix()
+    subnet_prefix = subnet_prefix.strip()
+
+    ws_ips = ws_discovery_scan(timeout=1.5)
+    target_ips = [f"{subnet_prefix}.{i}" for i in range(2, 255)]
+    for wip in ws_ips:
+        if not is_router_ip(wip) and wip not in target_ips:
+            target_ips.append(wip)
+
+    results = []
+    with ThreadPoolExecutor(max_workers=64) as executor:
+        futures = {executor.submit(probe_host_ports, ip): ip for ip in target_ips}
+        for future in as_completed(futures):
+            res = future.result()
+            if res is not None:
+                results.append(res)
+
+    results.sort(key=lambda x: [int(p) for p in x["ip"].split(".")])
+    return results
+
+
+# ==============================================================================
+# SIGNED TAPO & ONVIF PTZ
+# ==============================================================================
+
+def build_wsse_header(username, password):
+    nonce_raw = os.urandom(16)
+    created = datetime.datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ")
+    digest = hashlib.sha1(nonce_raw + created.encode("utf-8") + password.encode("utf-8")).digest()
+    password_digest = base64.b64encode(digest).decode("utf-8")
+    nonce_b64 = base64.b64encode(nonce_raw).decode("utf-8")
+
+    return f"""
+    <s:Header>
+        <Security s:mustUnderstand="1" xmlns="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-secext-1.0.xsd">
+            <UsernameToken>
+                <Username>{username}</Username>
+                <Password Type="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-username-token-profile-1.0#PasswordDigest">{password_digest}</Password>
+                <Nonce EncodingType="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-soap-message-security-1.0#Base64Binary">{nonce_b64}</Nonce>
+                <Created xmlns="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd">{created}</Created>
+            </UsernameToken>
+        </Security>
+    </s:Header>"""
+
+
+def execute_onvif_ptz(cam, direction, speed=0.5):
+    ip = cam.get("ip", "").strip()
+    port = int(cam.get("onvif_port", 2020) or 2020)
+    user = cam.get("username", "admin")
+    password = cam.get("password", "")
+    profile_token = cam.get("profile_token", "profile_1")
+
+    if not ip:
+        return False, "Keine Kamera-IP hinterlegt"
+
+    vx, vy, vz = 0.0, 0.0, 0.0
+    if direction == "left":
+        vx = -speed
+    elif direction == "right":
+        vx = speed
+    elif direction == "up":
+        vy = speed
+    elif direction == "down":
+        vy = -speed
+    elif direction == "zoom_in":
+        vz = speed
+    elif direction == "zoom_out":
+        vz = -speed
+
+    wsse = build_wsse_header(user, password)
+
+    if direction == "stop":
+        body = f"""
+        <s:Body xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema">
+            <Stop xmlns="http://www.onvif.org/ver20/ptz/wsdl">
+                <ProfileToken>{profile_token}</ProfileToken>
+                <PanTilt>true</PanTilt>
+                <Zoom>true</Zoom>
+            </Stop>
+        </s:Body>"""
+    else:
+        body = f"""
+        <s:Body xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema">
+            <ContinuousMove xmlns="http://www.onvif.org/ver20/ptz/wsdl">
+                <ProfileToken>{profile_token}</ProfileToken>
+                <Velocity>
+                    <PanTilt x="{vx}" y="{vy}" xmlns="http://www.onvif.org/ver10/schema"/>
+                    <Zoom x="{vz}" xmlns="http://www.onvif.org/ver10/schema"/>
+                </Velocity>
+            </ContinuousMove>
+        </s:Body>"""
+
+    envelope = f'<?xml version="1.0" encoding="UTF-8"?><s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope">{wsse}{body}</s:Envelope>'
+    endpoints = [
+        f"http://{ip}:{port}/onvif/ptz_service",
+        f"http://{ip}:{port}/onvif/device_service",
+        f"http://{ip}:2020/onvif/ptz_service"
+    ]
+
+    for url in endpoints:
+        try:
+            resp = requests.post(
+                url,
+                data=envelope.encode("utf-8"),
+                headers={"Content-Type": "application/soap+xml; charset=utf-8"},
+                timeout=2.5
+            )
+            if resp.status_code < 400:
+                if direction != "stop":
+                    threading.Timer(0.45, execute_onvif_ptz, args=(cam, "stop", 0)).start()
+                return True, "OK"
+        except Exception:
             continue
 
-        prov = ent.get("provider") or "Mediathek"
-        s_title = ent.get("show") or "Unbekannt"
-        raw_t = ent.get("title") or ""
-        norm_s = s_title.strip().lower()
-        norm_e = normalize_title(s_title, raw_t)
-        key = (prov.lower(), norm_s, norm_e)
-
-        clean_t = clean_display_title(s_title, raw_t)
-        if clean_t != raw_t:
-            ent["title"] = clean_t
-            changed = True
-
-        if key not in cleaned_entries:
-            cleaned_entries[key] = (eid, ent)
-        else:
-            prev_eid, prev_ent = cleaned_entries[key]
-            # Behalte die MP4-Version vor STRM
-            if ent.get("mode") == "mp4" and prev_ent.get("mode") != "mp4":
-                try:
-                    Path(prev_ent.get("file_path", "")).unlink(missing_ok=True)
-                except Exception:
-                    pass
-                cleaned_entries[key] = (eid, ent)
-                changed = True
-            else:
-                try:
-                    Path(ent.get("file_path", "")).unlink(missing_ok=True)
-                except Exception:
-                    pass
-                changed = True
-
-    if changed:
-        state["entries"] = {eid: ent for eid, ent in cleaned_entries.values()}
-        save_state(state)
-
-    return state
+    return False, "PTZ-Endpunkt antwortet nicht"
 
 
-def save_state(state: dict):
-    with state_lock:
-        STATE_FILE.write_text(json.dumps(state, indent=2, ensure_ascii=False), encoding="utf-8")
+# ==============================================================================
+# AUTHENTIFIZIERUNG & ROLLEN
+# ==============================================================================
+
+def login_required(f):
+    @wraps(f)
+    def decorated(*args, **kwargs):
+        if "user" not in session:
+            if request.path.startswith("/api/"):
+                return jsonify({"error": "Nicht angemeldet"}), 401
+            return redirect(url_for("login"))
+        return f(*args, **kwargs)
+    return decorated
 
 
-def sanitize_filename(name: str, max_len: int = 100) -> str:
-    cleaned = re.sub(r'[\\/*?:"<>|]', "", name)
-    cleaned = re.sub(r"\s+", " ", cleaned).strip(". ")
-    return cleaned[:max_len].strip() or "Unbenannt"
+def admin_required(f):
+    @wraps(f)
+    def decorated(*args, **kwargs):
+        if "user" not in session:
+            return jsonify({"error": "Nicht angemeldet"}), 401
+        if session.get("role") != "admin":
+            return jsonify({"error": "Keine Berechtigung (Nur für Administratoren)"}), 403
+        return f(*args, **kwargs)
+    return decorated
 
 
-def make_entry_id(seed: str) -> str:
-    cleaned = re.sub(r"[^a-zA-Z0-9_-]", "_", seed)
-    return cleaned[:80]
+LOGIN_FAILS = {}
+LOGIN_LOCK = threading.Lock()
+_STATUS_CACHE = {"t": 0.0, "size": 0}
 
 
-def jellyfin_request(method: str, path: str, cfg: dict, json_data: dict = None) -> requests.Response:
-    url = f"{cfg['jellyfin_url'].rstrip('/')}{path}"
-    headers = {"X-Emby-Token": cfg.get("jellyfin_api_key", "")}
-    return requests.request(method, url, headers=headers, json=json_data, timeout=8)
+@app.route("/healthz")
+def healthz():
+    return jsonify({"ok": True})
 
 
-def trigger_jellyfin_refresh(cfg: dict):
-    if not cfg.get("jellyfin_api_key"):
-        return
-    try:
-        jellyfin_request("POST", "/Library/Refresh", cfg)
-    except Exception as e:
-        print(f"[Jellyfin Refresh Error] {e}")
-
-
-def query_mediathek(query: str, channel: str = "", size: int = 50) -> List[dict]:
-    queries = [{"fields": ["topic", "title"], "query": query}]
-    if channel.strip():
-        queries.append({"fields": ["channel"], "query": channel.strip()})
-
-    payload = {
-        "queries": queries,
-        "sortBy": "timestamp",
-        "sortOrder": "desc",
-        "size": size,
-        "offset": 0
-    }
-    try:
-        resp = requests.post(MVW_API_URL, json=payload, headers={"User-Agent": USER_AGENT}, timeout=12)
-        resp.raise_for_status()
-        return resp.json().get("result", {}).get("results", [])
-    except Exception as e:
-        print(f"[MVW Error] {e}")
-        return []
-
-
-def pick_best_mvw_url(item: dict) -> str:
-    return item.get("url_video_hd") or item.get("url_video") or item.get("url_video_low") or item.get("url_website") or item.get("webpage_url") or item.get("url") or item.get("direct_url") or ""
-
-
-def write_tvshow_nfo(show_dir: Path, title: str, studio: str, plot: str = ""):
-    nfo_path = show_dir / "tvshow.nfo"
-    if nfo_path.exists():
-        return
-    xml = f"""<?xml version="1.0" encoding="utf-8" standalone="yes"?>
-<tvshow>
-  <title>{xml_escape(title)}</title>
-  <studio>{xml_escape(studio)}</studio>
-  <plot>{xml_escape(plot or f"Importiert aus {studio}")}</plot>
-</tvshow>
-"""
-    nfo_path.write_text(xml, encoding="utf-8")
-
-
-def write_episode_nfo(
-    nfo_path: Path,
-    title: str,
-    season: int,
-    episode: int,
-    plot: str,
-    aired: str,
-    studio: str,
-    runtime_min: int
-):
-    xml = f"""<?xml version="1.0" encoding="utf-8" standalone="yes"?>
-<episodedetails>
-  <title>{xml_escape(title)}</title>
-  <season>{season}</season>
-  <episode>{episode}</episode>
-  <plot>{xml_escape(plot or "")}</plot>
-  <aired>{xml_escape(aired)}</aired>
-  <studio>{xml_escape(studio)}</studio>
-  <runtime>{runtime_min}</runtime>
-</episodedetails>
-"""
-    nfo_path.write_text(xml, encoding="utf-8")
-
-
-def write_movie_nfo(
-    nfo_path: Path,
-    title: str,
-    plot: str,
-    aired: str,
-    studio: str,
-    runtime_min: int
-):
-    year = aired[:4] if len(aired) >= 4 else ""
-    xml = f"""<?xml version="1.0" encoding="utf-8" standalone="yes"?>
-<movie>
-  <title>{xml_escape(title)}</title>
-  <year>{xml_escape(year)}</year>
-  <plot>{xml_escape(plot or "")}</plot>
-  <premiered>{xml_escape(aired)}</premiered>
-  <studio>{xml_escape(studio)}</studio>
-  <runtime>{runtime_min}</runtime>
-</movie>
-"""
-    nfo_path.write_text(xml, encoding="utf-8")
-
-
-def download_file_stream(url: str, dest: Path) -> bool:
-    try:
-        with requests.get(url, headers={"User-Agent": USER_AGENT}, stream=True, timeout=30) as r:
-            r.raise_for_status()
-            with open(dest, "wb") as f:
-                for chunk in r.iter_content(chunk_size=1024 * 1024):
-                    if cancel_requested.is_set():
-                        dest.unlink(missing_ok=True)
-                        return False
-                    if chunk:
-                        f.write(chunk)
-        return True
-    except Exception as e:
-        print(f"[Download Stream Error] {url}: {e}")
-        dest.unlink(missing_ok=True)
-        return False
-
-
-def fetch_thumbnail(item_url: str, dest: Path, stream_url: str = "") -> bool:
-    if dest.exists() and dest.stat().st_size > 1000:
-        return True
-
-    # Stufe 1: Direkter Download falls Bild-URL angegeben
-    if item_url and any(item_url.lower().endswith(ext) for ext in (".jpg", ".jpeg", ".png", ".webp")):
-        try:
-            with requests.get(item_url, headers={"User-Agent": USER_AGENT}, timeout=8) as r:
-                if r.status_code == 200 and len(r.content) > 1000:
-                    dest.write_bytes(r.content)
-                    return True
-        except Exception:
-            pass
-
-    # Stufe 2: yt-dlp Metadaten Thumbnail-Extraktion
-    target_page = item_url if (item_url and item_url.startswith("http")) else stream_url
-    if target_page and target_page.startswith("http"):
-        try:
-            cmd = ["yt-dlp", "--no-warnings", "--write-thumbnail", "--skip-download", "-o", str(dest.with_suffix("")), target_page]
-            res = run_tracked_cmd(cmd, timeout=15)
-            if res.returncode == 0:
-                for ext in (".jpg", ".jpeg", ".png", ".webp"):
-                    candidate = dest.with_suffix(ext)
-                    if candidate.exists() and candidate.stat().st_size > 1000:
-                        if candidate != dest:
-                            shutil.move(str(candidate), str(dest))
-                        return True
-        except Exception:
-            pass
-
-    # Stufe 3: Schneller Frame-Grab mit ffmpeg
-    if stream_url and stream_url.startswith("http") and not dest.exists():
-        try:
-            cmd = [
-                "ffmpeg", "-y",
-                "-ss", "00:01:00",
-                "-i", stream_url,
-                "-vframes", "1",
-                "-q:v", "2",
-                str(dest)
-            ]
-            res = run_tracked_cmd(cmd, timeout=12)
-            if res.returncode == 0 and dest.exists() and dest.stat().st_size > 1000:
-                return True
-        except Exception:
-            pass
-
-    return False
-
-
-def ensure_category_art(cat_dir: Path, thumb_src: Path):
-    if not thumb_src or not thumb_src.exists():
-        return
-    for art_name in ("poster.jpg", "folder.jpg"):
-        art_dest = cat_dir / art_name
-        if not art_dest.exists():
-            try:
-                shutil.copy2(thumb_src, art_dest)
-            except Exception:
-                pass
-
-
-def extract_season_episode(text: str, default_ep: int = 1) -> tuple[int, int]:
-    if not text:
-        return 1, default_ep
-    
-    # 1. S02E05, S2E5, S02/E05, S2.E5, S2_E5
-    m = re.search(r'\bS(\d{1,2})[\s\.\-_/]*E(\d{1,3})\b', text, re.IGNORECASE)
-    if m:
-        return max(1, int(m.group(1))), max(1, int(m.group(2)))
-        
-    # 2. Staffel 2, Folge 5 / Staffel 2 Episode 5 / Season 2 Episode 5
-    m = re.search(r'\b(?:Staffel|Season)\s*(\d{1,2})(?:[^\w\d]+(?:Folge|Episode)\s*(\d{1,3}))?', text, re.IGNORECASE)
-    if m:
-        s = max(1, int(m.group(1)))
-        e = max(1, int(m.group(2))) if m.group(2) else default_ep
-        return s, e
-        
-    # 3. Standalone 'Staffel 2' / 'Season 2'
-    m = re.search(r'\b(?:Staffel|Season)\s*(\d{1,2})\b', text, re.IGNORECASE)
-    if m:
-        return max(1, int(m.group(1))), default_ep
-        
-    # 4. Standalone 'Folge 15' / 'Episode 15'
-    m = re.search(r'\b(?:Folge|Episode)\s*(\d{1,3})\b', text, re.IGNORECASE)
-    if m:
-        return 1, max(1, int(m.group(1)))
-        
-    return 1, default_ep
-
-def download_subtitle(sub_url: str, base_path: Path):
-    if not sub_url:
-        return
-    for ext in (".de.srt", ".de.vtt"):
-        sub_file = base_path.with_suffix(ext)
-        if sub_file.exists():
-            return
-    try:
-        with requests.get(sub_url, headers={"User-Agent": USER_AGENT}, timeout=8) as r:
-            if r.status_code == 200:
-                is_vtt = "vtt" in sub_url.lower() or "WEBVTT" in r.text[:20]
-                ext = ".de.vtt" if is_vtt else ".de.srt"
-                base_path.with_suffix(ext).write_text(r.text, encoding="utf-8")
-    except Exception as e:
-        print(f"[Subtitle Error] {sub_url}: {e}")
-
-
-def import_mediathek_items(
-    show_title: str,
-    channel: str,
-    items: List[dict],
-    mode: str = "strm",
-    subscribe: bool = False,
-    category: str = "Serien",
-    is_movie: bool = False,
-    provider: str = "Mediathek"
-):
-    cfg = load_config()
-    lang = cfg.get("language", "de")
-    media_root = Path(cfg.get("media_root", "/media"))
-    target_category_dir = media_root / sanitize_filename(category or "Serien")
-    target_category_dir.mkdir(parents=True, exist_ok=True)
-
-    state = load_state()
-
-    if subscribe and not is_movie:
-        sub_id = make_entry_id(f"sub_{show_title}_{channel}")
-        state["subscriptions"][sub_id] = {
-            "id": sub_id,
-            "show": show_title,
-            "channel": channel,
-            "mode": mode,
-            "category": category,
-            "is_movie": False,
-            "created_at": int(time.time())
-        }
-        save_state(state)
-
-    filtered_items = [it for it in items if not is_accessibility_version(it)] or items
-
-    seen_norms = set()
-    deduped_items = []
-    for it in filtered_items:
-        raw_t = it.get("title") or show_title
-        norm = normalize_title(show_title, raw_t)
-        if norm not in seen_norms:
-            seen_norms.add(norm)
-            deduped_items.append(it)
-
-    progress_state.update({
-        "active": True,
-        "percent": 0,
-        "done": 0,
-        "total": len(deduped_items),
-        "current": show_title,
-        "last_msg": ""
+@app.route("/api/status")
+@admin_required
+def api_status():
+    if time.time() - _STATUS_CACHE["t"] > 60:   # Ordnergroesse nur einmal pro Minute berechnen
+        _STATUS_CACHE.update(t=time.time(), size=dir_size(RECORDINGS_DIR))
+    usage = shutil.disk_usage(RECORDINGS_DIR)
+    settings = load_json(SETTINGS_FILE, {})
+    return jsonify({
+        "disk_total": usage.total, "disk_free": usage.free, "recordings_bytes": _STATUS_CACHE["size"],
+        "max_storage_gb": float(settings.get("max_storage_gb") or os.environ.get("MAX_STORAGE_GB") or 0),
+        "retention_days": int(settings.get("retention_days", 7)),
+        "backup": {"enabled": bool(BACKUP_DIR), **BACKUP_STATE},
+        "mqtt": bool(MQTT_HOST),
+        "live_archive": True   # Marker: Live-Archiv-Version laeuft
     })
 
-    try:
-        if is_movie:
-            for idx, it in enumerate(deduped_items, start=1):
-                if cancel_requested.is_set():
-                    progress_state["last_msg"] = t("msg_cancelled", lang)
-                    break
 
-                raw_title = it.get("title") or show_title
-                movie_title = clean_display_title(show_title, raw_title)
-                stream_url = pick_best_mvw_url(it) or it.get("url_video") or it.get("url_website") or ""
-                if not stream_url:
-                    continue
-
-                ts = it.get("timestamp") or 0
-                aired = datetime.fromtimestamp(ts).strftime("%Y-%m-%d") if ts else ""
-                year = aired[:4] if aired else ""
-                duration_min = max(1, int((it.get("duration") or 0) / 60))
-
-                folder_name = sanitize_filename(f"{movie_title} ({year})" if year else movie_title)
-                movie_dir = target_category_dir / folder_name
-                movie_dir.mkdir(parents=True, exist_ok=True)
-
-                base_name = folder_name
-                base_path = movie_dir / base_name
-
-                entry_id = make_entry_id(f"mov_{sanitize_filename(movie_title)}")
-                progress_state["current"] = f"{movie_title} ({idx}/{len(deduped_items)})"
-
-                actual_mode = mode
-                media_file = base_path.with_suffix(".strm")
-
-                if mode == "mp4":
-                    mp4_file = base_path.with_suffix(".mp4")
-                    if not mp4_file.exists():
-                        ok = download_file_stream(stream_url, mp4_file)
-                        if ok:
-                            media_file = mp4_file
-                            base_path.with_suffix(".strm").unlink(missing_ok=True)
-                        else:
-                            actual_mode = "strm"
-                    else:
-                        media_file = mp4_file
-
-                if actual_mode == "strm":
-                    strm_file = base_path.with_suffix(".strm")
-                    if not cfg.get("use_proxy_in_strm", False):
-                        strm_file.write_text(stream_url + "\n", encoding="utf-8")
-                    else:
-                        proxy_url = f"{cfg.get('base_url', '').rstrip('/')}/play/{entry_id}"
-                        strm_file.write_text(proxy_url + "\n", encoding="utf-8")
-                    media_file = strm_file
-
-                write_movie_nfo(
-                    base_path.with_suffix(".nfo"),
-                    title=movie_title,
-                    plot=it.get("description", ""),
-                    aired=aired,
-                    studio=channel or it.get("channel", "Mediathek"),
-                    runtime_min=duration_min
-                )
-                download_subtitle(it.get("url_subtitle", ""), base_path)
-
-                poster_file = movie_dir / "poster.jpg"
-                if fetch_thumbnail(it.get("url_website", ""), poster_file, stream_url):
-                    ensure_category_art(target_category_dir, poster_file)
-
-                state["entries"][entry_id] = {
-                    "id": entry_id,
-                    "source": "mediathek",
-                    "provider": provider,
-                    "show": show_title,
-                    "channel": channel or it.get("channel", ""),
-                    "title": movie_title,
-                    "mode": actual_mode,
-                    "category": category,
-                    "is_movie": True,
-                    "file_path": str(media_file),
-                    "base_path": str(base_path),
-                    "direct_url": stream_url,
-                    "page_url": it.get("url_website", ""),
-                    "subtitle_url": it.get("url_subtitle", ""),
-                    "aired": aired,
-                    "added_at": int(time.time())
-                }
-                save_state(state)
-                progress_state["done"] = idx
-                progress_state["percent"] = int((idx / max(1, len(deduped_items))) * 100)
-
-        else:
-            folder_name = sanitize_filename(show_title)
-            show_dir = target_category_dir / folder_name
-            show_dir.mkdir(parents=True, exist_ok=True)
-
-            write_tvshow_nfo(
-                show_dir,
-                title=show_title,
-                studio=channel or "Mediathek",
-                plot=deduped_items[0].get("description", "") if deduped_items else ""
-            )
-
-            for idx, it in enumerate(deduped_items, start=1):
-                if cancel_requested.is_set():
-                    progress_state["last_msg"] = t("msg_cancelled", lang)
-                    break
-
-                raw_ep_title = it.get("title") or f"Folge {idx}"
-                ep_title = clean_display_title(show_title, raw_ep_title)
-                stream_url = pick_best_mvw_url(it) or it.get("url_video") or it.get("url_website") or ""
-                if not stream_url:
-                    continue
-
-                season_num, ep_num = extract_season_episode(raw_ep_title, default_ep=idx)
-                season_dir = show_dir / f"Season {season_num:02d}"
-                season_dir.mkdir(parents=True, exist_ok=True)
-
-                safe_ep = sanitize_filename(ep_title, max_len=80)
-                base_name = f"{sanitize_filename(show_title, max_len=45)} - S{season_num:02d}E{ep_num:02d} - {safe_ep}"
-                base_path = season_dir / base_name
-
-                entry_id = make_entry_id(f"mvw_{sanitize_filename(show_title)}_{normalize_title(show_title, ep_title)}")
-
-                ts = it.get("timestamp") or 0
-                aired = datetime.fromtimestamp(ts).strftime("%Y-%m-%d") if ts else ""
-                duration_min = max(1, int((it.get("duration") or 0) / 60))
-
-                progress_state["current"] = f"{ep_title} ({idx}/{len(deduped_items)})"
-
-                actual_mode = mode
-                media_file = base_path.with_suffix(".strm")
-
-                if mode == "mp4":
-                    mp4_file = base_path.with_suffix(".mp4")
-                    if not mp4_file.exists():
-                        ok = download_file_stream(stream_url, mp4_file)
-                        if ok:
-                            media_file = mp4_file
-                            base_path.with_suffix(".strm").unlink(missing_ok=True)
-                        else:
-                            actual_mode = "strm"
-                    else:
-                        media_file = mp4_file
-
-                if actual_mode == "strm":
-                    strm_file = base_path.with_suffix(".strm")
-                    if not cfg.get("use_proxy_in_strm", False):
-                        strm_file.write_text(stream_url + "\n", encoding="utf-8")
-                    else:
-                        proxy_url = f"{cfg.get('base_url', '').rstrip('/')}/play/{entry_id}"
-                        strm_file.write_text(proxy_url + "\n", encoding="utf-8")
-                    media_file = strm_file
-
-                write_episode_nfo(
-                    base_path.with_suffix(".nfo"),
-                    title=ep_title,
-                    season=season_num,
-                    episode=ep_num,
-                    plot=it.get("description", ""),
-                    aired=aired,
-                    studio=channel or it.get("channel", "Mediathek"),
-                    runtime_min=duration_min
-                )
-                download_subtitle(it.get("url_subtitle", ""), base_path)
-
-                thumb_file = base_path.with_name(base_path.stem + "-thumb.jpg")
-                if fetch_thumbnail(it.get("url_website", ""), thumb_file, stream_url):
-                    ensure_category_art(target_category_dir, thumb_file)
-                    for art_name in ("poster.jpg", "backdrop.jpg", f"season{season_num:02d}-poster.jpg"):
-                        art_path = show_dir / art_name
-                        if not art_path.exists():
-                            shutil.copy2(thumb_file, art_path)
-                    for s_art in ("folder.jpg", "poster.jpg"):
-                        s_art_path = season_dir / s_art
-                        if not s_art_path.exists():
-                            shutil.copy2(thumb_file, s_art_path)
-
-                state["entries"][entry_id] = {
-                    "id": entry_id,
-                    "source": "mediathek",
-                    "provider": provider,
-                    "show": show_title,
-                    "channel": channel or it.get("channel", ""),
-                    "title": ep_title,
-                    "mode": actual_mode,
-                    "category": category,
-                    "is_movie": False,
-                    "file_path": str(media_file),
-                    "base_path": str(base_path),
-                    "direct_url": stream_url,
-                    "page_url": it.get("url_website", ""),
-                    "subtitle_url": it.get("url_subtitle", ""),
-                    "aired": aired,
-                    "added_at": int(time.time())
-                }
-                save_state(state)
-
-                progress_state["done"] = idx
-                progress_state["percent"] = int((idx / max(1, len(deduped_items))) * 100)
-
-        trigger_jellyfin_refresh(cfg)
-        if not cancel_requested.is_set():
-            progress_state["last_msg"] = f"OK: {show_title} ({len(deduped_items)})"
-    except Exception as e:
-        progress_state["last_msg"] = f"Error: {e}"
-    finally:
-        progress_state["active"] = False
-
-
-def import_custom_url(
-    url: str,
-    custom_show_name: str = "",
-    mode: str = "strm",
-    category: str = "YouTube"
-):
-    cfg = load_config()
-    lang = cfg.get("language", "de")
-    media_root = Path(cfg.get("media_root", "/media"))
-    state = load_state()
-
-    target_category_dir = media_root / sanitize_filename(category or "YouTube")
-    target_category_dir.mkdir(parents=True, exist_ok=True)
-
-    progress_state.update({
-        "active": True,
-        "percent": 0,
-        "done": 0,
-        "total": 1,
-        "current": t("progress_working", lang),
-        "last_msg": ""
-    })
-
-    try:
-        cmd_meta = ["yt-dlp", "-J", "--flat-playlist", url]
-        res = run_tracked_cmd(cmd_meta, timeout=40)
-        if res.returncode != 0:
-            raise ValueError(f"yt-dlp: {res.stderr[:200]}")
-
-        meta = json.loads(res.stdout)
-        is_playlist = "entries" in meta and bool(meta["entries"])
-        raw_items = meta["entries"] if is_playlist else [meta]
-
-        detected_title = custom_show_name.strip() or meta.get("title") or "YouTube Import"
-        folder_name = sanitize_filename(detected_title)
-        show_dir = target_category_dir / folder_name
-        season_dir = show_dir / "Season 01"
-        season_dir.mkdir(parents=True, exist_ok=True)
-
-        write_tvshow_nfo(show_dir, title=detected_title, studio=meta.get("extractor_key") or "YouTube", plot=meta.get("description", ""))
-
-        progress_state["total"] = len(raw_items)
-
-        for idx, it in enumerate(raw_items, start=1):
-            if cancel_requested.is_set():
-                progress_state["last_msg"] = t("msg_cancelled", lang)
-                break
-
-            ep_title = clean_display_title(detected_title, it.get("title") or f"Video {idx}")
-            item_url = it.get("webpage_url") or it.get("url") or url
-            progress_state["current"] = f"{ep_title} ({idx}/{len(raw_items)})"
-
-            entry_id = make_entry_id(f"yt_{it.get('id', idx)}_{idx}")
-            safe_ep = sanitize_filename(ep_title, max_len=80)
-            base_name = f"{sanitize_filename(detected_title, max_len=60)} - S01E{idx:02d} - {safe_ep}"
-            base_path = season_dir / base_name
-
-            upload_date = it.get("upload_date") or ""
-            aired = f"{upload_date[:4]}-{upload_date[4:6]}-{upload_date[6:8]}" if len(upload_date) == 8 else ""
-            duration_min = max(1, int((it.get("duration") or 0) / 60))
-
-            actual_mode = mode
-            media_file = base_path.with_suffix(".strm")
-
-            if mode == "mp4":
-                mp4_file = base_path.with_suffix(".mp4")
-                if not mp4_file.exists():
-                    dl_cmd = [
-                        "yt-dlp",
-                        "-f", "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best",
-                        "--no-warnings",
-                        "-o", str(mp4_file),
-                        item_url
-                    ]
-                    dl_res = run_tracked_cmd(dl_cmd, timeout=600)
-                    if dl_res.returncode == 0 and mp4_file.exists():
-                        media_file = mp4_file
-                        base_path.with_suffix(".strm").unlink(missing_ok=True)
-                    else:
-                        actual_mode = "strm"
-                else:
-                    media_file = mp4_file
-
-            if actual_mode == "strm":
-                strm_file = base_path.with_suffix(".strm")
-                proxy_url = f"{cfg.get('base_url', '').rstrip('/')}/play/{entry_id}"
-                strm_file.write_text(proxy_url + "\n", encoding="utf-8")
-                media_file = strm_file
-
-            write_episode_nfo(
-                base_path.with_suffix(".nfo"),
-                title=ep_title,
-                season=1,
-                episode=idx,
-                plot=it.get("description", ""),
-                aired=aired,
-                studio=it.get("extractor_key") or "YouTube",
-                runtime_min=duration_min
-            )
-
-            thumb_file = base_path.with_name(base_path.stem + "-thumb.jpg")
-            if fetch_thumbnail(item_url, thumb_file):
-                for art_name in ("poster.jpg", "backdrop.jpg", "season01-poster.jpg"):
-                    art_path = show_dir / art_name
-                    if not art_path.exists():
-                        shutil.copy2(thumb_file, art_path)
-
-            state["entries"][entry_id] = {
-                "id": entry_id,
-                "source": "youtube",
-                "provider": "YouTube",
-                "show": detected_title,
-                "channel": it.get("extractor_key") or "YouTube",
-                "title": ep_title,
-                "mode": actual_mode,
-                "category": category,
-                "is_movie": False,
-                "file_path": str(media_file),
-                "base_path": str(base_path),
-                "direct_url": "",
-                "page_url": item_url,
-                "subtitle_url": "",
-                "aired": aired,
-                "added_at": int(time.time())
-            }
-            save_state(state)
-
-            progress_state["done"] = idx
-            progress_state["percent"] = int((idx / max(1, len(raw_items))) * 100)
-
-        trigger_jellyfin_refresh(cfg)
-        if not cancel_requested.is_set():
-            progress_state["last_msg"] = f"OK: {detected_title} ({len(raw_items)})"
-    except Exception as e:
-        progress_state["last_msg"] = f"Error: {e}"
-    finally:
-        progress_state["active"] = False
-
-
-def resolve_stream_url(entry: dict) -> Optional[str]:
+def login_blocked(ip):
     now = time.time()
-    entry_id = entry["id"]
-
-    cached = stream_cache.get(entry_id)
-    if cached and cached.get("expires", 0) > now:
-        return cached["url"]
-
-    direct = entry.get("direct_url") or ""
-    page = entry.get("page_url") or ""
-
-    is_direct_media = direct.startswith("http") and (
-        ".mp4" in direct.lower() or
-        ".m3u8" in direct.lower() or
-        "mediathekviewweb" in direct.lower() or
-        "daserste" in direct.lower() or
-        "zdf.de" in direct.lower() or
-        "arte.tv" in direct.lower()
-    )
-
-    if is_direct_media:
-        return direct
-
-    # Web portal stream (z.B. YouTube) -> Auflösen per yt-dlp
-    target_url = page if (page and page.startswith("http")) else direct
-    if target_url and target_url.startswith("http"):
-        try:
-            cmd = ["yt-dlp", "-g", "--no-warnings", target_url]
-            res = run_tracked_cmd(cmd, timeout=30)
-            lines = [ln.strip() for ln in res.stdout.splitlines() if ln.strip().startswith("http")]
-            if lines:
-                stream_cache[entry_id] = {"url": lines[0], "expires": now + 3600}
-                return lines[0]
-        except Exception as e:
-            print(f"[Resolve Stream Error] {entry_id}: {e}")
-
-    return direct or None
+    with LOGIN_LOCK:
+        LOGIN_FAILS[ip] = [t for t in LOGIN_FAILS.get(ip, []) if now - t < 600]
+        return len(LOGIN_FAILS[ip]) >= 5
 
 
-def download_single_entry_mp4(entry: dict) -> bool:
-    try:
-        base = Path(entry["base_path"])
-        mp4_file = base.with_suffix(".mp4")
-        if mp4_file.exists() and mp4_file.stat().st_size > 10000:
-            base.with_suffix(".strm").unlink(missing_ok=True)
-            return True
+@app.route("/login", methods=["GET", "POST"])
+def login():
+    error = None
+    settings = load_json(SETTINGS_FILE, {})
+    lang = settings.get("language", "de")
 
-        ok = False
-        if entry.get("direct_url"):
-            ok = download_file_stream(entry["direct_url"], mp4_file)
-        if not ok and entry.get("page_url") and not cancel_requested.is_set():
-            cmd = ["yt-dlp", "-f", "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best", "-o", str(mp4_file), entry["page_url"]]
-            res = run_tracked_cmd(cmd, timeout=600)
-            ok = res.returncode == 0 and mp4_file.exists()
-        if ok:
-            base.with_suffix(".strm").unlink(missing_ok=True)
-            return True
-    except Exception as e:
-        print(f"[Download Error] {entry.get('title')}: {e}")
-    return False
+    if request.method == "POST":
+        username = (request.form.get("username") or "").strip()
+        password = request.form.get("password") or ""
+        users = load_json(USERS_FILE, {})
+        ip = request.remote_addr or "?"
 
+        if login_blocked(ip):
+            error = "Zu viele Fehlversuche, bitte 10 Minuten warten / Too many attempts, please wait 10 minutes"
+            return render_template("login.html", error=error, lang=lang, version=APP_VERSION), 429
 
-def run_show_download_all(show_name: str):
-    cancel_requested.clear()
-    cfg = load_config()
-    lang = cfg.get("language", "de")
-    progress_state.update({
-        "active": True,
-        "percent": 0,
-        "done": 0,
-        "total": 1,
-        "current": show_name,
-        "last_msg": ""
-    })
+        if username in users and check_password_hash(users[username]["password_hash"], password):
+            LOGIN_FAILS.pop(ip, None)
+            session["user"] = username
+            session["role"] = users[username].get("role", "readonly")
+            return redirect(url_for("index"))
+        with LOGIN_LOCK:
+            LOGIN_FAILS.setdefault(ip, []).append(time.time())
+        error = "Ungültiger Benutzername oder Passwort / Invalid credentials"
 
-    clean_target = re.sub(r"\s*\([^\)]+\)$", "", show_name).strip().lower()
-
-    try:
-        st = load_state()
-        to_download = []
-        for eid, entry in st.get("entries", {}).items():
-            e_show = re.sub(r"\s*\([^\)]+\)$", "", entry.get("show") or "").strip().lower()
-            if e_show == clean_target and entry.get("mode") != "mp4":
-                to_download.append(entry)
-
-        progress_state["total"] = len(to_download)
-        if not to_download:
-            progress_state["last_msg"] = f"Keine STRM-Folgen für {show_name} gefunden."
-            return
-
-        downloaded = 0
-        for idx, entry in enumerate(to_download, start=1):
-            if cancel_requested.is_set():
-                progress_state["last_msg"] = t("msg_download_cancelled", lang)
-                break
-
-            progress_state["current"] = f"{entry.get('title')} ({idx}/{len(to_download)})"
-            progress_state["done"] = idx
-            progress_state["percent"] = int((idx / len(to_download)) * 100)
-
-            if download_single_entry_mp4(entry):
-                entry["mode"] = "mp4"
-                entry["file_path"] = str(Path(entry["base_path"]).with_suffix(".mp4"))
-                downloaded += 1
-
-        for sub in st.get("subscriptions", {}).values():
-            s_show = re.sub(r"\s*\([^\)]+\)$", "", sub.get("show") or "").strip().lower()
-            if s_show == clean_target:
-                sub["mode"] = "mp4"
-        save_state(st)
-
-        trigger_jellyfin_refresh(cfg)
-        if not cancel_requested.is_set():
-            progress_state["last_msg"] = f"OK: {show_name} ({downloaded}/{len(to_download)})"
-    finally:
-        progress_state["active"] = False
+    return render_template("login.html", error=error, lang=lang, version=APP_VERSION)
 
 
-def run_subscription_sync():
-    cfg = load_config()
-    state = load_state()
-    subs = list(state.get("subscriptions", {}).values())
-
-    for sub in subs:
-        if cancel_requested.is_set():
-            break
-        try:
-            results = query_mediathek(sub["show"], channel=sub.get("channel", ""), size=50)
-            exact = [r for r in results if r.get("topic", "").lower() == sub["show"].lower()]
-            if exact:
-                import_mediathek_items(
-                    sub["show"],
-                    sub.get("channel", ""),
-                    exact,
-                    sub.get("mode", "strm"),
-                    subscribe=True,
-                    category=sub.get("category", "Serien"),
-                    is_movie=sub.get("is_movie", False)
-                )
-        except Exception as e:
-            print(f"[Abo-Sync] {sub['show']}: {e}")
-
-    if cfg.get("auto_cleanup_expired", True):
-        state = load_state()
-        changed = False
-        for eid, entry in list(state.get("entries", {}).items()):
-            if entry.get("mode") == "strm" and entry.get("direct_url"):
-                try:
-                    head = requests.head(entry["direct_url"], timeout=6, allow_redirects=True)
-                    if head.status_code in (404, 410):
-                        Path(entry["file_path"]).unlink(missing_ok=True)
-                        base = Path(entry["base_path"])
-                        base.with_suffix(".nfo").unlink(missing_ok=True)
-                        del state["entries"][eid]
-                        changed = True
-                except Exception:
-                    pass
-        if changed:
-            save_state(state)
-            trigger_jellyfin_refresh(cfg)
+@app.route("/logout")
+def logout():
+    session.clear()
+    return redirect(url_for("login"))
 
 
-def run_catalog_sync():
-    cancel_requested.clear()
-    cfg = load_config()
-    lang = cfg.get("language", "de")
-    if not cfg.get("catalog_enabled", True):
-        return
-
-    cat_mode = cfg.get("catalog_mode", "strm")
-    max_eps = max(1, int(cfg.get("catalog_max_episodes_per_show", 10)))
-
-    active_presets = cfg.get("catalog_active_presets", ["filme", "krimi", "doku", "satire", "kochen", "kinder"])
-    for p_key in active_presets:
-        if cancel_requested.is_set():
-            break
-        if p_key in CATALOG_PRESETS:
-            p_data = CATALOG_PRESETS[p_key]
-            for s in p_data["shows"]:
-                if cancel_requested.is_set():
-                    break
-                try:
-                    results = query_mediathek(s["title"], channel=s.get("channel", ""), size=max_eps * 2)
-                    exact = [r for r in results if r.get("topic", "").strip().lower() == s["title"].strip().lower()]
-                    if not exact:
-                        exact = results[:max_eps]
-                    if exact:
-                        import_mediathek_items(
-                            s["title"],
-                            s.get("channel", ""),
-                            exact,
-                            mode=cat_mode,
-                            subscribe=True,
-                            category=p_data["category"],
-                            is_movie=p_data.get("is_movie", False),
-                            provider="Mediathek"
-                        )
-                except Exception as e:
-                    print(f"[Sync Mediathek Error] {s['title']}: {e}")
-
-    # Benutzerdefinierte Sendungen synchronisieren
-    for cs in cfg.get("catalog_custom_shows", []):
-        if cancel_requested.is_set():
-            break
-        c_title = cs if isinstance(cs, str) else cs.get("title", "")
-        c_cat = "Serien" if isinstance(cs, str) else cs.get("category", "Serien")
-        c_movie = False if isinstance(cs, str) else cs.get("is_movie", False)
-        if c_title:
-            try:
-                results = query_mediathek(c_title, size=max_eps * 2)
-                exact = [r for r in results if r.get("topic", "").strip().lower() == c_title.strip().lower()]
-                if not exact:
-                    exact = results[:max_eps]
-                if exact:
-                    import_mediathek_items(
-                        c_title,
-                        "",
-                        exact,
-                        mode=cat_mode,
-                        subscribe=True,
-                        category=c_cat,
-                        is_movie=c_movie,
-                        provider="Mediathek"
-                    )
-            except Exception as e:
-                print(f"[Sync Custom Show Error] {c_title}: {e}")
-
-    trigger_jellyfin_refresh(cfg)
-    if not cancel_requested.is_set():
-        progress_state["last_msg"] = f"OK: Mediathek-Sync ({cat_mode.upper()})"
-    progress_state["active"] = False
-
-
-def background_loop():
-    while True:
-        cfg = load_config()
-        interval = max(1, int(cfg.get("sync_interval_hours", 12)))
-        time.sleep(interval * 3600)
-        run_subscription_sync()
-        if cfg.get("catalog_enabled", True) and cfg.get("catalog_auto_sync", True):
-            run_catalog_sync()
-
-
-threading.Thread(target=background_loop, daemon=True).start()
-
-
-@app.get("/play/{entry_id}")
-def play_proxy(entry_id: str):
-    state = load_state()
-    clean_id = entry_id.replace(".ts", "").replace(".strm", "")
-    entry = state["entries"].get(clean_id) or state["entries"].get(entry_id)
-    if not entry:
-        for eid, ent in state["entries"].items():
-            if eid.startswith(clean_id) or clean_id.startswith(eid):
-                entry = ent
-                break
-    if not entry:
-        raise HTTPException(status_code=404, detail="Eintrag nicht gefunden")
-
-    url = resolve_stream_url(entry)
-    if not url:
-        raise HTTPException(status_code=502, detail="Stream nicht verfügbar")
-
-    return RedirectResponse(
-        url=url,
-        status_code=302,
-        headers={"Access-Control-Allow-Origin": "*"}
+@app.route("/")
+@login_required
+def index():
+    return render_template(
+        "index.html",
+        username=session.get("user"),
+        role=session.get("role", "readonly"),
+        version=APP_VERSION
     )
 
 
-@app.get("/api/progress")
-def get_progress():
-    return JSONResponse(progress_state)
+# ==============================================================================
+# API: BOOTSTRAP, UPDATE-CHECK, KAMERAS & EINSTELLUNGEN
+# ==============================================================================
 
+@app.route("/api/bootstrap", methods=["GET"])
+@login_required
+def api_bootstrap():
+    role = session.get("role", "readonly")
+    settings = load_json(SETTINGS_FILE, {})
+    cameras = load_json(CAMERAS_FILE, [])
+    upd = check_for_updates(force=False) if role == "admin" else {}
 
-@app.post("/api/cancel")
-def cancel_current_operation(tab: str = "library"):
-    cancel_requested.set()
-    with procs_lock:
-        for p in list(active_procs):
-            try:
-                p.terminate()
-            except Exception:
-                pass
-    progress_state["active"] = False
-    progress_state["last_msg"] = "Abgebrochen."
-    return RedirectResponse(f"/?tab={tab}", status_code=303)
+    safe_cameras = []
+    for c in cameras:
+        with workers_lock:
+            w = camera_workers.get(c["id"])
+            online = w.connected if w else False
+            motion = w.motion_detected if w else False
 
-
-@app.get("/set-language/{lang}")
-def route_set_language(lang: str, tab: str = "catalog"):
-    if lang in ("de", "en"):
-        cfg = load_config()
-        cfg["language"] = lang
-        save_config(cfg)
-    return RedirectResponse(f"/?tab={tab}", status_code=303)
-
-
-@app.get("/api/test-jellyfin")
-def api_test_jellyfin():
-    cfg = load_config()
-    try:
-        r = jellyfin_request("GET", "/System/Info", cfg)
-        r.raise_for_status()
-        info = r.json()
-        return {"ok": True, "msg": f"OK: {info.get('ServerName')} (v{info.get('Version')})"}
-    except Exception as e:
-        return {"ok": False, "msg": str(e)}
-
-
-@app.post("/catalog/sync")
-def route_catalog_sync(tab: str = "catalog"):
-    threading.Thread(target=run_catalog_sync, daemon=True).start()
-    return RedirectResponse(f"/?tab={tab}", status_code=303)
-
-
-@app.post("/catalog/config")
-def route_catalog_config(
-    catalog_enabled: Optional[str] = Form(None),
-    catalog_auto_sync: Optional[str] = Form(None),
-    catalog_mode: str = Form("strm"),
-    catalog_max_episodes: int = Form(10),
-    active_presets: List[str] = Form(default=[]),
-    tab: str = Form("catalog")
-):
-    cfg = load_config()
-    cfg["catalog_enabled"] = bool(catalog_enabled)
-    cfg["catalog_auto_sync"] = bool(catalog_auto_sync)
-    cfg["catalog_mode"] = catalog_mode
-    cfg["catalog_max_episodes_per_show"] = max(1, min(50, catalog_max_episodes))
-    cfg["catalog_active_presets"] = active_presets
-    save_config(cfg)
-    return RedirectResponse(f"/?tab={tab}", status_code=303)
-
-
-@app.post("/catalog/add-custom")
-def route_catalog_add_custom(
-    show_title: str = Form(...),
-    category: str = Form("Serien"),
-    is_movie: Optional[str] = Form(None),
-    tab: str = "catalog"
-):
-    cfg = load_config()
-    shows = cfg.get("catalog_custom_shows", [])
-    title = show_title.strip()
-    if title:
-        existing = [s for s in shows if (s if isinstance(s, str) else s.get("title", "")).lower() == title.lower()]
-        if not existing:
-            shows.append({
-                "title": title,
-                "category": category,
-                "is_movie": bool(is_movie)
-            })
-            cfg["catalog_custom_shows"] = shows
-            save_config(cfg)
-    return RedirectResponse(f"/?tab={tab}", status_code=303)
-
-
-@app.post("/catalog/delete-custom")
-def route_catalog_delete_custom(show_title: str = Form(...), tab: str = "catalog"):
-    cfg = load_config()
-    shows = cfg.get("catalog_custom_shows", [])
-    cfg["catalog_custom_shows"] = [s for s in shows if (s if isinstance(s, str) else s.get("title", "")).lower() != show_title.lower()]
-    save_config(cfg)
-    return RedirectResponse(f"/?tab={tab}", status_code=303)
-
-
-@app.post("/upgrade/{entry_id}")
-def route_upgrade_single(entry_id: str):
-    state = load_state()
-    entry = state["entries"].get(entry_id)
-    if entry and entry.get("mode") != "mp4":
-        threading.Thread(target=download_single_entry_mp4, args=(entry,), daemon=True).start()
-    return RedirectResponse("/?tab=library", status_code=303)
-
-
-def run_show_fetch_all(show_name: str, channel: str = "", category: str = "Serien"):
-    cancel_requested.clear()
-    cfg = load_config()
-    lang = cfg.get("language", "de")
-    progress_state.update({
-        "active": True,
-        "percent": 0,
-        "done": 0,
-        "total": 1,
-        "current": f"{t('progress_working', lang)}: {show_name}",
-        "last_msg": ""
-    })
-    try:
-        results = query_mediathek(show_name, channel=channel, size=250)
-        matching = [r for r in results if r.get("topic", "").strip().lower() == show_name.strip().lower()] or results
-        if matching:
-            import_mediathek_items(
-                show_name,
-                channel or (matching[0].get("channel", "") if matching else ""),
-                matching,
-                mode=cfg.get("default_mode", "strm"),
-                subscribe=True,
-                category=category,
-                is_movie=False,
-                provider="Mediathek"
-            )
-            progress_state["last_msg"] = f"{t('msg_complete_success', lang)}: {show_name} ({len(matching)} {t('label_entries_count', lang)})"
+        if role == "admin":
+            cam_copy = dict(c)
         else:
-            progress_state["last_msg"] = f"{t('no_results', lang)}: {show_name}"
-    except Exception as e:
-        progress_state["last_msg"] = f"Error: {e}"
-    finally:
-        progress_state["active"] = False
-
-
-@app.post("/show/fetch-all")
-def route_fetch_all(show_name: str = Form(...), channel: str = Form(""), category: str = Form("Serien")):
-    threading.Thread(target=run_show_fetch_all, args=(show_name, channel, category), daemon=True).start()
-    return RedirectResponse("/?tab=library", status_code=303)
-
-@app.post("/show/download-all")
-def route_download_all(show_name: str = Form(...)):
-    threading.Thread(target=run_show_download_all, args=(show_name,), daemon=True).start()
-    return RedirectResponse("/?tab=library", status_code=303)
-
-
-@app.post("/delete/{entry_id}")
-def delete_entry(entry_id: str):
-    state = load_state()
-    entry = state["entries"].get(entry_id)
-    if entry:
-        base = Path(entry.get("base_path", ""))
-        for suffix in (".strm", ".mp4", ".nfo", ".de.srt", ".de.vtt"):
-            base.with_suffix(suffix).unlink(missing_ok=True)
-        base.with_name(base.stem + "-thumb.jpg").unlink(missing_ok=True)
-        del state["entries"][entry_id]
-        save_state(state)
-        trigger_jellyfin_refresh(load_config())
-    return RedirectResponse("/?tab=library", status_code=303)
-
-
-@app.post("/delete/show")
-def delete_show(show_name: str = Form(...)):
-    cfg = load_config()
-    state = load_state()
-    removed_count = 0
-    show_dirs_to_clean = set()
-
-    clean_target = re.sub(r"\s*\([^\)]+\)$", "", show_name).strip().lower()
-
-    for eid, entry in list(state.get("entries", {}).items()):
-        e_show = re.sub(r"\s*\([^\)]+\)$", "", entry.get("show") or "").strip().lower()
-        if e_show == clean_target:
-            removed_count += 1
-            base = Path(entry.get("base_path", ""))
-            for suffix in (".strm", ".mp4", ".nfo", ".de.srt", ".de.vtt"):
-                base.with_suffix(suffix).unlink(missing_ok=True)
-            base.with_name(base.stem + "-thumb.jpg").unlink(missing_ok=True)
-
-            parent_dir = base.parent
-            show_dir = parent_dir.parent if parent_dir.name.startswith("Season ") else parent_dir
-            if show_dir.exists():
-                show_dirs_to_clean.add(show_dir)
-
-            del state["entries"][eid]
-
-    for sdir in show_dirs_to_clean:
-        shutil.rmtree(sdir, ignore_errors=True)
-
-    for sub_id, sub in list(state.get("subscriptions", {}).items()):
-        s_show = re.sub(r"\s*\([^\)]+\)$", "", sub.get("show") or "").strip().lower()
-        if s_show == clean_target:
-            del state["subscriptions"][sub_id]
-
-    media_root = Path(cfg.get("media_root", "/media"))
-    safe_show = sanitize_filename(show_name)
-    clean_safe_show = sanitize_filename(re.sub(r"\s*\([^\)]+\)$", "", show_name).strip())
-
-    if media_root.exists():
-        for s_name in (safe_show, clean_safe_show):
-            if (media_root / s_name).exists():
-                shutil.rmtree(media_root / s_name, ignore_errors=True)
-            for l1 in media_root.iterdir():
-                if l1.is_dir():
-                    if (l1 / s_name).exists():
-                        shutil.rmtree(l1 / s_name, ignore_errors=True)
-                    for l2 in l1.iterdir():
-                        if l2.is_dir() and (l2 / s_name).exists():
-                            shutil.rmtree(l2 / s_name, ignore_errors=True)
-
-    save_state(state)
-    trigger_jellyfin_refresh(cfg)
-    return RedirectResponse("/?tab=library", status_code=303)
-
-
-@app.post("/sub/delete/{sub_id}")
-def delete_sub(sub_id: str):
-    state = load_state()
-    if sub_id in state.get("subscriptions", {}):
-        del state["subscriptions"][sub_id]
-        save_state(state)
-    return RedirectResponse("/?tab=library", status_code=303)
-
-
-@app.get("/", response_class=HTMLResponse)
-def index(request: Request = None, tab: str = "catalog", q: str = "", channel: str = ""):
-    cfg = load_config()
-    lang = cfg.get("language", "de")
-
-    # Automatische Host-Erkennung falls default
-    if request:
-        detected = str(request.base_url).rstrip("/")
-        if detected and "127.0.0.1" not in detected and "localhost" not in detected:
-            if cfg.get("base_url") in ("http://localhost:8082", "http://DEINE_OMV_IP:8082", ""):
-                cfg["base_url"] = detected
-                save_config(cfg)
-
-    state = load_state()
-    entries = list(state.get("entries", {}).values())
-    subs = list(state.get("subscriptions", {}).values())
-
-    shows_map: Dict[str, dict] = {}
-    for e in entries:
-        raw_show = e.get("show") or "Unbekannt"
-        clean_show_title = re.sub(r"\s*\([^\)]+\)$", "", raw_show).strip() or raw_show.strip()
-        prov = e.get("provider") or "Mediathek"
-        show_key = f"{prov.lower()}_{clean_show_title.lower()}"
-
-        if show_key not in shows_map:
-            shows_map[show_key] = {
-                "title": clean_show_title,
-                "provider": prov,
-                "channel": e.get("channel") or prov,
-                "category": e.get("category") or "General",
-                "episodes": [],
-                "seen_episodes": set(),
-                "latest_added": e.get("added_at") or 0,
-                "has_mp4": False,
-                "has_strm": False
+            cam_copy = {
+                "id": c["id"],
+                "name": c.get("name", "Camera"),
+                "recording_mode": c.get("recording_mode", "live"),
+                "ptz_enabled": False
             }
+        cam_copy["online"] = online
+        cam_copy["motion"] = motion
+        safe_cameras.append(cam_copy)
 
-        ep_norm = normalize_title(clean_show_title, e.get("title") or "")
-        if ep_norm not in shows_map[show_key]["seen_episodes"]:
-            shows_map[show_key]["seen_episodes"].add(ep_norm)
-            shows_map[show_key]["episodes"].append(e)
+    return jsonify({
+        "version": APP_VERSION,
+        "update_info": upd,
+        "user": session.get("user"),
+        "role": role,
+        "settings": settings if role == "admin" else {"language": settings.get("language", "de")},
+        "cameras": safe_cameras,
+        "detected_subnet": get_local_subnet_prefix()
+    })
 
-        if (e.get("added_at") or 0) > shows_map[show_key]["latest_added"]:
-            shows_map[show_key]["latest_added"] = e.get("added_at") or 0
-        if e.get("mode") == "mp4":
-            shows_map[show_key]["has_mp4"] = True
+
+@app.route("/api/update_check", methods=["GET"])
+@admin_required
+def api_update_check():
+    upd = check_for_updates(force=True)
+    return jsonify({
+        "current_version": APP_VERSION,
+        "latest_version": upd.get("latest_version", APP_VERSION),
+        "update_available": upd.get("update_available", False),
+        "repo_url": upd.get("repo_url", f"https://github.com/{GITHUB_REPO}")
+    })
+
+
+@app.route("/api/cameras", methods=["GET", "POST"])
+@login_required
+def api_cameras():
+    if request.method == "GET":
+        if session.get("role") != "admin":
+            return jsonify({"error": "Forbidden"}), 403
+        return jsonify(load_json(CAMERAS_FILE, []))
+
+    if session.get("role") != "admin":
+        return jsonify({"error": "Keine Berechtigung"}), 403
+
+    data = request.json or {}
+    cameras = load_json(CAMERAS_FILE, [])
+    cam_id = data.get("id") or str(uuid.uuid4())[:8]
+
+    ip = (data.get("ip") or "").strip()
+    user = (data.get("username") or "admin").strip()
+    password = data.get("password") or ""
+    brand = data.get("brand") or "tapo"
+    rtsp_url = (data.get("rtsp_url") or "").strip()
+
+    if not rtsp_url and ip:
+        if brand == "tapo":
+            rtsp_url = f"rtsp://{user}:{password}@{ip}:554/stream1"
+        elif brand == "hikvision":
+            rtsp_url = f"rtsp://{user}:{password}@{ip}:554/Streaming/Channels/101"
+        elif brand == "reolink":
+            rtsp_url = f"rtsp://{user}:{password}@{ip}:554/h264Preview_01_main"
         else:
-            shows_map[show_key]["has_strm"] = True
+            rtsp_url = f"rtsp://{user}:{password}@{ip}:554/stream1"
 
-    sorted_shows = sorted(shows_map.values(), key=lambda x: x["latest_added"], reverse=True)
-    count_strm = sum(1 for e in entries if e.get("mode") != "mp4")
-    count_mp4 = sum(1 for e in entries if e.get("mode") == "mp4")
+    rec_mode = data.get("recording_mode", "live")
+    if rec_mode not in ("live", "motion", "24/7"):
+        rec_mode = "live"
 
-    # --- TAB: CATALOG ---
-    active_presets = set(cfg.get("catalog_active_presets", ["filme", "krimi", "doku", "satire", "kochen", "kinder"]))
-    custom_shows = cfg.get("catalog_custom_shows", [])
-    max_eps = cfg.get("catalog_max_episodes_per_show", 10)
-    current_cat_mode = cfg.get("catalog_mode", "strm")
+    existing = next((c for c in cameras if c["id"] == cam_id), None)
+    cam_obj = {
+        "id": cam_id,
+        "name": (data.get("name") or f"Kamera {ip}").strip(),
+        "brand": brand,
+        "ip": ip,
+        "onvif_port": int(data.get("onvif_port") or (2020 if brand == "tapo" else 80)),
+        "username": user,
+        "password": password,
+        "rtsp_url": rtsp_url,
+        "recording_mode": rec_mode,
+        "ptz_enabled": bool(data.get("ptz_enabled", True)),
+        "motion_sensitivity": int(data.get("motion_sensitivity", existing.get("motion_sensitivity", 50) if existing else 50)),
+        "privacy_zones": clean_zones(data.get("privacy_zones", existing.get("privacy_zones", []) if existing else [])),
+        "motion_zones": clean_zones(data.get("motion_zones", existing.get("motion_zones", []) if existing else []))
+    }
 
-    catalog_cards_html = ""
-    for p_id, p_info in CATALOG_PRESETS.items():
-        is_checked = p_id in active_presets
-        shows_list_str = ", ".join(s["title"] for s in p_info["shows"])
-        p_title = t(p_info.get("title_key", ""), lang) or p_info.get("category", "")
-        catalog_cards_html += f"""
-        <div class="preset-row">
-            <label class="preset-label">
-                <input type="checkbox" name="active_presets" value="{p_id}" {'checked' if is_checked else ''}>
-                <strong>{html.escape(p_title)}</strong>
-                <span class="cat-pill">{html.escape(p_info['category'])}</span>
-            </label>
-            <div class="shows-preview">{html.escape(shows_list_str)}</div>
-        </div>
-        """
+    if existing:
+        idx = cameras.index(existing)
+        cameras[idx] = cam_obj
+    else:
+        cameras.append(cam_obj)
 
-    custom_shows_rows = ""
-    for s in custom_shows:
-        title = s if isinstance(s, str) else s.get("title", "")
-        cat = "Serien" if isinstance(s, str) else s.get("category", "Serien")
-        is_m = False if isinstance(s, str) else s.get("is_movie", False)
-        custom_shows_rows += f"""<tr>
-            <td><strong>{html.escape(title)}</strong></td>
-            <td><span class="cat-pill">{html.escape(cat)}</span> {'(Film)' if is_m else ''}</td>
-            <td style="text-align:right;">
-                <form method="post" action="/catalog/delete-custom" style="display:inline;">
-                    <input type="hidden" name="show_title" value="{html.escape(title)}">
-                    <button type="submit" class="btn-danger-sm">{t('btn_delete', lang)}</button>
-                </form>
-            </td>
-        </tr>"""
+    save_json(CAMERAS_FILE, cameras)
+    sync_camera_workers()
+    return jsonify({"status": "ok", "camera": cam_obj})
 
-    # --- TAB: SEARCH ---
-    search_html = ""
-    if tab == "search" and q.strip():
+
+@app.route("/api/cameras/<cam_id>", methods=["DELETE"])
+@admin_required
+def api_delete_camera(cam_id):
+    cameras = load_json(CAMERAS_FILE, [])
+    cameras = [c for c in cameras if c["id"] != cam_id]
+    save_json(CAMERAS_FILE, cameras)
+    sync_camera_workers()
+    return jsonify({"status": "ok"})
+
+
+@app.route("/api/cameras/<cam_id>/mode", methods=["POST"])
+@admin_required
+def api_camera_mode(cam_id):
+    data = request.json or {}
+    mode = data.get("recording_mode", "live")
+    if mode not in ("live", "motion", "24/7"):
+        return jsonify({"error": "Ungültiger Modus"}), 400
+
+    cameras = load_json(CAMERAS_FILE, [])
+    for c in cameras:
+        if c["id"] == cam_id:
+            c["recording_mode"] = mode
+            break
+    save_json(CAMERAS_FILE, cameras)
+    sync_camera_workers()
+    return jsonify({"status": "ok", "recording_mode": mode})
+
+
+def clean_zones(zones):
+    """Nur gueltige Rechtecke (0..1, relativ zum Bild) behalten."""
+    out = []
+    for z in (zones if isinstance(zones, list) else [])[:50]:
         try:
-            raw = query_mediathek(q.strip(), channel=channel.strip(), size=100)
-            grouped: Dict[tuple, List[dict]] = {}
-            for r in raw:
-                key = (r.get("topic") or "Unbekannt", r.get("channel") or "")
-                grouped.setdefault(key, []).append(r)
+            x = min(1.0, max(0.0, float(z["x"])))
+            y = min(1.0, max(0.0, float(z["y"])))
+            w = min(1.0 - x, max(0.0, float(z["w"])))
+            h = min(1.0 - y, max(0.0, float(z["h"])))
+        except (KeyError, TypeError, ValueError):
+            continue
+        if w > 0.005 and h > 0.005:
+            out.append({"x": round(x, 4), "y": round(y, 4), "w": round(w, 4), "h": round(h, 4)})
+    return out
 
-            if not grouped:
-                search_html = f"<div class='card'>{t('no_results', lang)}</div>"
-            else:
-                for (topic, chan), items in grouped.items():
-                    norm_topic = clean_display_title(topic, topic)
-                    search_html += f"""
-                    <div class="card" style="margin-bottom:12px;">
-                      <div class="card-head">
-                        <div>
-                          <strong>{html.escape(norm_topic)}</strong>
-                          <span class="badge">{html.escape(chan)}</span>
-                          <span class="muted" style="margin-left:8px;">{len(items)} {t('label_entries_count', lang)}</span>
-                        </div>
-                      </div>
-                      <form method="post" action="/import" class="inline-form" style="margin-top:10px;">
-                        <input type="hidden" name="show_title" value="{html.escape(topic)}">
-                        <input type="hidden" name="channel" value="{html.escape(chan)}">
-                        <input type="hidden" name="raw_items" value="{html.escape(json.dumps(items))}">
-                        <select name="category">
-                          <option value="Serien">{t('folder_prefix', lang)} {t('cat_krimi', lang)} (Serien)</option>
-                          <option value="Filme">{t('folder_prefix', lang)} {t('cat_filme', lang)} (Filme)</option>
-                          <option value="Kochen-Ernaehrung">{t('folder_prefix', lang)} {t('cat_kochen', lang)}</option>
-                          <option value="Verbraucher">{t('folder_prefix', lang)} {t('cat_verbraucher', lang)}</option>
-                          <option value="Dokus">{t('folder_prefix', lang)} {t('cat_doku', lang)}</option>
-                          <option value="Wissen">{t('folder_prefix', lang)} {t('cat_wissen', lang)}</option>
-                          <option value="Reise-Heimat">{t('folder_prefix', lang)} {t('cat_reise', lang)}</option>
-                          <option value="Gesundheit">{t('folder_prefix', lang)} {t('cat_gesundheit', lang)}</option>
-                          <option value="Satire-Talk">{t('folder_prefix', lang)} {t('cat_satire', lang)}</option>
-                          <option value="Reportagen">{t('folder_prefix', lang)} {t('cat_reportage', lang)}</option>
-                          <option value="Kultur">{t('folder_prefix', lang)} {t('cat_kultur', lang)}</option>
-                          <option value="Kinder">{t('folder_prefix', lang)} {t('cat_kinder', lang)}</option>
-                          <option value="Sport">{t('folder_prefix', lang)} {t('cat_sport', lang)}</option>
-                        </select>
-                        <select name="mode">
-                          <option value="strm">{t('opt_strm', lang)}</option>
-                          <option value="mp4">{t('opt_mp4', lang)}</option>
-                        </select>
-                        <label class="chk"><input type="checkbox" name="is_movie"> {t('label_movie', lang)}</label>
-                        <label class="chk"><input type="checkbox" name="subscribe" checked> {t('label_sub', lang)}</label>
-                        <button type="submit" class="btn">{t('btn_import', lang)}</button>
-                      </form>
-                    </div>
-                    """
-        except Exception as e:
-            search_html = f"<div class='card err'>{t('search_error', lang)} {html.escape(str(e))}</div>"
 
-    # --- TAB: LIBRARY CARDS ---
-    shows_cards_html = ""
-    for s in sorted_shows:
-        s_title = s["title"]
-        s_chan = s["channel"]
-        s_cat = s.get("category", "Serien")
-        eps = sorted(s["episodes"], key=lambda x: x.get("title", ""))
-        added_date = datetime.fromtimestamp(s["latest_added"]).strftime("%d.%m.%Y, %H:%M") if s["latest_added"] else "-"
+@app.route("/api/live-status")
+@login_required
+def api_live_status():
+    out = {}
+    with workers_lock:
+        for cid, w in camera_workers.items():
+            out[cid] = {"online": bool(w.connected), "motion": bool(w.motion_detected), "recording": w.writer is not None}
+    return jsonify(out)
 
-        badges = [f'<span class="cat-pill">{html.escape(s.get("provider", "Mediathek"))}</span>']
-        if s["has_strm"]:
-            badges.append('<span class="badge">STRM</span>')
-        if s["has_mp4"]:
-            badges.append('<span class="badge ok">MP4</span>')
-        badges_html = " ".join(badges)
 
-        fetch_all_btn = f'''
-            <form method="post" action="/show/fetch-all" style="display:inline; margin-right:4px;">
-                <input type="hidden" name="show_name" value="{html.escape(s_title)}">
-                <input type="hidden" name="channel" value="{html.escape(s_chan)}">
-                <input type="hidden" name="category" value="{html.escape(s_cat)}">
-                <button type="submit" class="btn-sm" style="background:#15803d;" title="{t('btn_fetch_all_title', lang)}">{t('btn_fetch_all', lang)}</button>
-            </form>
-        ''' if s.get("provider", "Mediathek").lower() == "mediathek" else ""
+@app.route("/api/cameras/<cam_id>/zones", methods=["POST"])
+@admin_required
+def api_camera_zones(cam_id):
+    data = request.json or {}
+    cameras = load_json(CAMERAS_FILE, [])
+    for c in cameras:
+        if c["id"] == cam_id:
+            if "privacy_zones" in data:
+                c["privacy_zones"] = clean_zones(data["privacy_zones"])
+            if "motion_zones" in data:
+                c["motion_zones"] = clean_zones(data["motion_zones"])
+            if "motion_sensitivity" in data:
+                try:
+                    c["motion_sensitivity"] = max(1, min(100, int(data["motion_sensitivity"])))
+                except (TypeError, ValueError):
+                    pass
+            break
+    save_json(CAMERAS_FILE, cameras)
+    sync_camera_workers()
+    return jsonify({"status": "ok"})
 
-        download_all_btn = f'''
-            <form method="post" action="/show/download-all" style="display:inline; margin-right:4px;">
-                <input type="hidden" name="show_name" value="{html.escape(s_title)}">
-                <button type="submit" class="btn-sm" style="background:#2563eb;" title="{t('btn_download_season', lang)}">{t('btn_download_season', lang)}</button>
-            </form>
-        ''' if s["has_strm"] else ""
 
-        ep_rows = ""
-        for ep in eps:
-            ep_mode = '<span class="badge ok">MP4</span>' if ep.get("mode") == "mp4" else '<span class="badge">STRM</span>'
-            up_btn = f'''<form method="post" action="/upgrade/{ep['id']}" style="display:inline;">
-                        <button type="submit" class="btn-sm">{t('btn_download_single', lang)}</button>
-                    </form>''' if ep.get("mode") == "strm" else ""
-            del_btn = f'''<form method="post" action="/delete/{ep['id']}" style="display:inline;" onsubmit="return confirm('{t('confirm_delete_entry', lang)}');">
-                    <button type="submit" class="btn-danger-sm">{t('btn_delete', lang)}</button>
-                </form>'''
-            ep_rows += f'''
-                <tr>
-                    <td style="font-size:0.9rem;">{html.escape(ep.get('title') or 'Unbenannt')}</td>
-                    <td>{ep_mode}</td>
-                    <td class="muted" style="font-size:0.85rem;">{html.escape(ep.get('aired') or '-')}</td>
-                    <td style="text-align:right;">{up_btn} {del_btn}</td>
-                </tr>
-            '''
+@app.route("/api/scan", methods=["POST"])
+@admin_required
+def api_scan_network():
+    data = request.json or {}
+    subnet = data.get("subnet", "").strip()
+    found = hybrid_network_scan(subnet_prefix=subnet)
+    return jsonify({"found": found, "subnet": subnet or get_local_subnet_prefix()})
 
-        shows_cards_html += f'''
-        <div class="card" style="margin-bottom:12px;">
-            <div class="card-head">
-                <div>
-                    <strong style="font-size:1.05rem;">{html.escape(s_title)}</strong>
-                    <span class="badge">{html.escape(s_chan)}</span>
-                    <span class="cat-pill">{html.escape(s_cat)}</span>
-                    <span class="badge ok">{len(eps)}</span>
-                    {badges_html}
-                    <span class="muted" style="margin-left:10px; font-size:0.8rem;">{added_date}</span>
-                </div>
-                <div>
-                    {fetch_all_btn} {download_all_btn}
-                    <form method="post" action="/delete/show" style="display:inline;" onsubmit="return confirm('{t('confirm_delete_show', lang)}');">
-                        <input type="hidden" name="show_name" value="{html.escape(s_title)}">
-                        <button type="submit" class="btn-danger-sm">{t('btn_delete', lang)}</button>
-                    </form>
-                </div>
-            </div>
-            <details style="margin-top:8px;">
-                <summary class="muted" style="cursor:pointer; font-size:0.85rem;">{t('show_entries_toggle', lang)} ({len(eps)}) ▾</summary>
-                <table style="margin-top:8px; width:100%;">
-                    <thead>
-                        <tr>
-                            <th>{t('th_title', lang)}</th>
-                            <th>{t('th_mode', lang)}</th>
-                            <th>{t('th_date', lang)}</th>
-                            <th style="text-align:right;">{t('th_action', lang)}</th>
-                        </tr>
-                    </thead>
-                    <tbody>{ep_rows}</tbody>
-                </table>
-            </details>
-        </div>
-        '''
 
-    sub_rows = "".join(
-        f'''<tr>
-            <td><strong>{html.escape(s['show'])}</strong> ({html.escape(s.get('channel',''))})</td>
-            <td><span class="cat-pill">{html.escape(s.get('category','Serien'))}</span></td>
-            <td>{html.escape(s.get('mode','strm').upper())}</td>
-            <td style="text-align:right;">
-                <form method="post" action="/sub/delete/{s['id']}" style="display:inline;">
-                    <button type="submit" class="btn-danger-sm">{t('btn_sub_cancel', lang)}</button>
-                </form>
-                <form method="post" action="/show/download-all" style="display:inline; margin-left:6px;">
-                    <input type="hidden" name="show_name" value="{html.escape(s['show'])}">
-                    <button type="submit" class="btn-sm" style="background:#2563eb;">{t('btn_download_season', lang)}</button>
-                </form>
-            </td>
-        </tr>'''
-        for s in subs
+@app.route("/api/ptz/<cam_id>", methods=["POST"])
+@admin_required
+def api_ptz(cam_id):
+    data = request.json or {}
+    direction = data.get("direction", "stop")
+    cameras = load_json(CAMERAS_FILE, [])
+    cam = next((c for c in cameras if c["id"] == cam_id), None)
+    if not cam:
+        return jsonify({"error": "Kamera nicht gefunden"}), 404
+    ok, msg = execute_onvif_ptz(cam, direction)
+    return jsonify({"status": "ok" if ok else "error", "message": msg})
+
+
+@app.route("/api/settings", methods=["POST"])
+@admin_required
+def api_save_settings():
+    data = request.json or {}
+    settings = load_json(SETTINGS_FILE, {})
+
+    if "language" in data and data["language"] in ("en", "de", "fr", "es"):
+        settings["language"] = data["language"]
+
+    if "recording_interval" in data:
+        val = int(data["recording_interval"])
+        if val in (15, 30, 45, 60, 75, 90, 105, 120):
+            settings["recording_interval"] = val
+        else:
+            settings["recording_interval"] = max(15, min(120, val))
+
+    if "retention_days" in data:
+        settings["retention_days"] = max(1, min(365, int(data["retention_days"])))
+    if "motion_post_buffer" in data:
+        settings["motion_post_buffer"] = max(5, min(300, int(data["motion_post_buffer"])))
+    if "ntfy_url" in data:
+        settings["ntfy_url"] = data["ntfy_url"].strip()
+    if "ha_webhook_url" in data:
+        settings["ha_webhook_url"] = data["ha_webhook_url"].strip()
+    if "github_repo" in data and data["github_repo"].strip():
+        settings["github_repo"] = data["github_repo"].strip()
+
+    save_json(SETTINGS_FILE, settings)
+    check_for_updates(force=True)
+    return jsonify({"status": "ok", "settings": settings})
+
+
+# ==============================================================================
+# API: BENUTZERVERWALTUNG (ADMIN & READONLY)
+# ==============================================================================
+
+@app.route("/api/users", methods=["GET", "POST"])
+@admin_required
+def api_users():
+    users = load_json(USERS_FILE, {})
+    if request.method == "GET":
+        result = [
+            {"username": u, "role": info.get("role", "readonly"), "created_at": info.get("created_at", "")}
+            for u, info in users.items()
+        ]
+        return jsonify(result)
+
+    data = request.json or {}
+    username = (data.get("username") or "").strip()
+    password = data.get("password") or ""
+    role = data.get("role", "readonly")
+
+    if not username or not password:
+        return jsonify({"error": "Benutzername und Passwort erforderlich"}), 400
+    if role not in ("admin", "readonly"):
+        role = "readonly"
+
+    users[username] = {
+        "password_hash": generate_password_hash(password),
+        "role": role,
+        "created_at": datetime.datetime.now().isoformat()
+    }
+    save_json(USERS_FILE, users)
+    return jsonify({"status": "ok"})
+
+
+@app.route("/api/users/<username>", methods=["DELETE"])
+@admin_required
+def api_delete_user(username):
+    users = load_json(USERS_FILE, {})
+    if username not in users:
+        return jsonify({"error": "Benutzer nicht gefunden"}), 404
+
+    admin_count = sum(1 for u, info in users.items() if info.get("role") == "admin")
+    if users[username].get("role") == "admin" and admin_count <= 1:
+        return jsonify({"error": "Der letzte Administrator kann nicht gelöscht werden"}), 400
+
+    del users[username]
+    save_json(USERS_FILE, users)
+    return jsonify({"status": "ok"})
+
+
+# ==============================================================================
+# API: LIVE STREAM & SNAPSHOT
+# ==============================================================================
+
+def generate_mjpeg(cam_id):
+    while True:
+        with workers_lock:
+            worker = camera_workers.get(cam_id)
+        if worker is None:
+            break
+        jpg = worker.get_jpeg()
+        if jpg:
+            yield (
+                b"--frame\r\n"
+                b"Content-Type: image/jpeg\r\n\r\n" + jpg + b"\r\n"
+            )
+        time.sleep(0.08)
+
+
+@app.route("/api/stream/<cam_id>")
+@login_required
+def api_stream(cam_id):
+    return Response(
+        generate_mjpeg(cam_id),
+        mimetype="multipart/x-mixed-replace; boundary=frame"
     )
 
-    return f"""<!doctype html>
-<html lang="{lang}">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Mediathek-STRM</title>
-<style>
-  body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; background: #0f1115; color: #d1d5db; margin: 0; padding: 18px; line-height: 1.4; }}
-  .nav-bar {{ display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid #232730; padding-bottom: 10px; margin-bottom: 18px; flex-wrap: wrap; gap: 8px; }}
-  .nav {{ display: flex; gap: 8px; flex-wrap: wrap; }}
-  .nav a {{ color: #9ca3af; text-decoration: none; padding: 6px 12px; border-radius: 5px; font-weight: 500; font-size: 0.92rem; }}
-  .nav a.active {{ background: #2563eb; color: #fff; }}
-  .lang-switch {{ display: flex; gap: 4px; font-size: 0.85rem; align-items: center; }}
-  .lang-switch a {{ color: #9ca3af; text-decoration: none; padding: 3px 7px; border-radius: 4px; border: 1px solid #2e3440; }}
-  .lang-switch a.current {{ background: #374151; color: #fff; font-weight: bold; border-color: #4b5563; }}
-  input, select {{ background: #161920; border: 1px solid #2e3440; color: #fff; padding: 6px 10px; border-radius: 5px; font-size: 0.9rem; }}
-  .btn {{ background: #2563eb; color: #fff; border: none; padding: 6px 12px; border-radius: 5px; cursor: pointer; font-weight: 500; font-size: 0.9rem; }}
-  .btn-sm {{ background: #374151; color: #fff; border: none; padding: 4px 8px; border-radius: 4px; cursor: pointer; font-size: 0.8rem; }}
-  .btn-danger-sm {{ background: #991b1b; color: #fff; border: none; padding: 4px 8px; border-radius: 4px; cursor: pointer; font-size: 0.8rem; }}
-  .btn-sync {{ background: #15803d; color: #fff; border: none; padding: 8px 16px; border-radius: 5px; cursor: pointer; font-weight: 600; font-size: 0.95rem; }}
-  .card {{ background: #14171e; border: 1px solid #222630; border-radius: 6px; padding: 12px; margin-bottom: 10px; }}
-  .card-head {{ display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; }}
-  .inline-form {{ display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }}
-  .badge {{ background: #2a303c; color: #9ca3af; padding: 2px 6px; border-radius: 4px; font-size: 0.78rem; }}
-  .badge.ok {{ background: #14532d; color: #86efac; }}
-  .cat-pill {{ background: #1e3a5f; color: #93c5fd; padding: 2px 6px; border-radius: 4px; font-size: 0.78rem; }}
-  .muted {{ color: #6b7280; font-size: 0.85rem; }}
-  .err {{ color: #ef4444; }}
-  .chk {{ font-size: 0.85rem; display: flex; align-items: center; gap: 5px; cursor: pointer; }}
-  table {{ width: 100%; border-collapse: collapse; background: #14171e; border-radius: 6px; overflow: hidden; }}
-  th, td {{ padding: 8px 10px; border-bottom: 1px solid #222630; text-align: left; font-size: 0.88rem; }}
-  th {{ background: #1a1e27; font-size: 0.78rem; text-transform: uppercase; color: #9ca3af; }}
-  .progress-wrap {{ display: none; background: #14171e; border: 1px solid #2563eb; padding: 10px; border-radius: 6px; margin-bottom: 14px; font-size: 0.88rem; }}
-  .bar-bg {{ background: #222630; height: 8px; border-radius: 4px; overflow: hidden; margin-top: 6px; }}
-  .bar-fill {{ background: #2563eb; height: 100%; width: 0%; transition: width 0.3s; }}
-  .form-grid {{ display: grid; gap: 10px; max-width: 550px; }}
-  .form-grid label {{ display: flex; flex-direction: column; gap: 4px; font-size: 0.88rem; }}
-  .preset-row {{ display: flex; align-items: center; justify-content: space-between; padding: 8px 10px; border-bottom: 1px solid #1f232b; gap: 12px; }}
-  .preset-row:last-child {{ border-bottom: none; }}
-  .preset-label {{ display: flex; align-items: center; gap: 8px; font-size: 0.92rem; cursor: pointer; min-width: 260px; }}
-  .shows-preview {{ font-size: 0.8rem; color: #6b7280; text-align: right; }}
-</style>
-</head>
-<body>
-  <div class="nav-bar">
-    <div class="nav">
-      <a href="/?tab=catalog" class="{'active' if tab=='catalog' else ''}">{t('nav_catalog', lang)}</a>
-      <a href="/?tab=url" class="{'active' if tab=='url' else ''}">{t('nav_youtube', lang)}</a>
-      <a href="/?tab=search" class="{'active' if tab=='search' else ''}">{t('nav_search', lang)}</a>
-      <a href="/?tab=library" class="{'active' if tab=='library' else ''}">{t('nav_library', lang)} ({len(sorted_shows)})</a>
-      <a href="/?tab=settings" class="{'active' if tab=='settings' else ''}">{t('nav_settings', lang)}</a>
-    </div>
-    <div class="lang-switch">
-      <a href="/set-language/de?tab={tab}" class="{'current' if lang=='de' else ''}">DE</a>
-      <a href="/set-language/en?tab={tab}" class="{'current' if lang=='en' else ''}">EN</a>
-    </div>
-  </div>
 
-  <div id="progressBox" class="progress-wrap">
-    <div style="display:flex; justify-content:space-between; align-items:center; gap:10px;">
-      <div id="progressText">{t('progress_working', lang)}</div>
-      <form id="cancelForm" method="post" action="/api/cancel?tab={tab}" style="margin:0;">
-        <button type="submit" class="btn-danger-sm" style="padding:4px 10px; font-weight:600;">{t('btn_cancel', lang)}</button>
-      </form>
-    </div>
-    <div class="bar-bg"><div id="progressFill" class="bar-fill"></div></div>
-  </div>
-
-  {f'''
-  <div class="card" style="margin-bottom:14px;">
-    <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px;">
-      <div>
-        <strong>{t('catalog_heading', lang)}</strong>
-        <div class="muted" style="font-size:0.85rem;">{t('catalog_desc', lang)}</div>
-      </div>
-      <form method="post" action="/catalog/sync">
-        <button type="submit" class="btn-sync">{t('btn_sync_now', lang)}</button>
-      </form>
-    </div>
-  </div>
-
-  <form method="post" action="/catalog/config">
-    <div class="card" style="margin-bottom:14px;">
-      <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:12px;">
-        <div style="display:flex; gap:14px; align-items:center; flex-wrap:wrap;">
-          <label class="chk">
-            <input type="checkbox" name="catalog_enabled" {'checked' if cfg.get('catalog_enabled', True) else ''}> {t('chk_active', lang)}
-          </label>
-          <label class="chk">
-            <input type="checkbox" name="catalog_auto_sync" {'checked' if cfg.get('catalog_auto_sync', True) else ''}> {t('chk_auto_sync', lang)}
-          </label>
-        </div>
-        <div class="inline-form">
-          <label style="font-size:0.85rem;">{t('label_import_type', lang)}
-            <select name="catalog_mode">
-              <option value="strm" {'selected' if current_cat_mode=='strm' else ''}>{t('opt_strm', lang)}</option>
-              <option value="mp4" {'selected' if current_cat_mode=='mp4' else ''}>{t('opt_mp4', lang)}</option>
-            </select>
-          </label>
-          <label style="font-size:0.85rem;">{t('label_max_episodes', lang)}
-            <input type="number" name="catalog_max_episodes" value="{max_eps}" min="1" max="50" style="width:55px;">
-          </label>
-          <button type="submit" class="btn">{t('btn_save', lang)}</button>
-        </div>
-      </div>
-    </div>
-
-    <div class="card" style="padding:4px 0; margin-bottom:16px;">
-      {catalog_cards_html}
-    </div>
-    <div style="text-align:right; margin-bottom:20px;">
-      <button type="submit" class="btn">{t('btn_save_selection', lang)}</button>
-    </div>
-  </form>
-
-  <h4 style="margin:18px 0 8px 0;">{t('custom_shows_heading', lang)}</h4>
-  <div class="card">
-    <form method="post" action="/catalog/add-custom" class="inline-form" style="margin-bottom:10px;">
-      <input type="text" name="show_title" placeholder="{t('placeholder_show_title', lang)}" style="min-width:240px;" required>
-      <select name="category">
-        <option value="Serien">{t('folder_prefix', lang)} {t('cat_krimi', lang)} (Serien)</option>
-        <option value="Filme">{t('folder_prefix', lang)} {t('cat_filme', lang)} (Filme)</option>
-        <option value="Kochen-Ernaehrung">{t('folder_prefix', lang)} {t('cat_kochen', lang)}</option>
-        <option value="Verbraucher">{t('folder_prefix', lang)} {t('cat_verbraucher', lang)}</option>
-        <option value="Dokus">{t('folder_prefix', lang)} {t('cat_doku', lang)}</option>
-        <option value="Wissen">{t('folder_prefix', lang)} {t('cat_wissen', lang)}</option>
-        <option value="Reise-Heimat">{t('folder_prefix', lang)} {t('cat_reise', lang)}</option>
-        <option value="Gesundheit">{t('folder_prefix', lang)} {t('cat_gesundheit', lang)}</option>
-        <option value="Satire-Talk">{t('folder_prefix', lang)} {t('cat_satire', lang)}</option>
-        <option value="Reportagen">{t('folder_prefix', lang)} {t('cat_reportage', lang)}</option>
-        <option value="Kultur">{t('folder_prefix', lang)} {t('cat_kultur', lang)}</option>
-        <option value="Kinder">{t('folder_prefix', lang)} {t('cat_kinder', lang)}</option>
-        <option value="Sport">{t('folder_prefix', lang)} {t('cat_sport', lang)}</option>
-      </select>
-      <label class="chk"><input type="checkbox" name="is_movie"> {t('chk_is_movie', lang)}</label>
-      <button type="submit" class="btn">{t('btn_add', lang)}</button>
-    </form>
-    {f"""
-    <table>
-      <thead><tr><th>{t('th_title', lang)}</th><th>{t('th_folder', lang)}</th><th style="text-align:right;">{t('th_action', lang)}</th></tr></thead>
-      <tbody>{custom_shows_rows}</tbody>
-    </table>
-    """ if custom_shows else f"<span class='muted'>{t('no_custom_shows', lang)}</span>"}
-  </div>
-  ''' if tab == 'catalog' else ''}
-
-  {f'''
-  <div class="card">
-    <h3 style="margin-top:0;">{t('url_heading', lang)}</h3>
-    <p class="muted" style="margin-top:0;">{t('url_desc', lang)}</p>
-    <form method="post" action="/import-url" class="form-grid">
-      <label>
-        {t('label_url', lang)}
-        <input type="url" name="url" placeholder="https://www.youtube.com/playlist?list=... oder Video-Link" style="width:100%;" required>
-      </label>
-      <label>
-        {t('label_custom_title', lang)}
-        <input type="text" name="custom_title" placeholder="{t('placeholder_auto', lang)}">
-      </label>
-      <label>
-        {t('label_category', lang)}
-        <select name="category">
-          <option value="YouTube">YouTube</option>
-          <option value="Dokus">{t('cat_doku', lang)}</option>
-          <option value="Kultur">{t('cat_kultur', lang)}</option>
-          <option value="Kinder">{t('cat_kinder', lang)}</option>
-          <option value="Kochen-Ernaehrung">{t('cat_kochen', lang)}</option>
-          <option value="Sport">{t('cat_sport', lang)}</option>
-          <option value="Filme">{t('cat_filme', lang)}</option>
-          <option value="Serien">{t('cat_krimi', lang)}</option>
-        </select>
-      </label>
-      <label>
-        {t('label_import_type', lang)}
-        <select name="mode">
-          <option value="strm">{t('opt_strm', lang)}</option>
-          <option value="mp4">{t('opt_mp4', lang)}</option>
-        </select>
-      </label>
-      <div><button type="submit" class="btn">{t('btn_import_url', lang)}</button></div>
-    </form>
-  </div>
-  ''' if tab == 'url' else ''}
-
-  {f'''
-  <div class="card" style="margin-bottom:14px;">
-    <h3 style="margin-top:0;">{t('search_heading', lang)}</h3>
-    <p class="muted" style="margin-top:0;">{t('search_desc', lang)}</p>
-    <form method="get" action="/" class="inline-form">
-      <input type="hidden" name="tab" value="search">
-      <input type="text" name="q" value="{html.escape(q)}" placeholder="{t('search_placeholder', lang)}" style="min-width:280px;" required>
-      <input type="text" name="channel" value="{html.escape(channel)}" placeholder="{t('channel_placeholder', lang)}" style="width:140px;">
-      <button type="submit" class="btn">{t('btn_search', lang)}</button>
-    </form>
-  </div>
-  {search_html}
-  ''' if tab == 'search' else ''}
-
-  {f'''
-  <div class="card" style="margin-bottom:14px;">
-    <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px;">
-      <div>
-        <strong>Medien-Übersicht</strong>
-        <span class="muted" style="margin-left:8px;">{len(sorted_shows)} Sendungen/Filme | {count_strm} STRM Streams | {count_mp4} Lokale MP4s</span>
-      </div>
-      <div>
-        <form method="post" action="/catalog/sync" style="display:inline;">
-          <button type="submit" class="btn-sync">{t('btn_sync_now', lang)}</button>
-        </form>
-      </div>
-    </div>
-  </div>
-
-  <h4 style="margin:16px 0 8px 0;">{t('subs_heading', lang)}</h4>
-  <div class="card" style="margin-bottom:18px;">
-    {f"""
-    <table>
-      <thead><tr><th>{t('th_title', lang)}</th><th>{t('th_folder', lang)}</th><th>{t('th_mode', lang)}</th><th style="text-align:right;">{t('th_action', lang)}</th></tr></thead>
-      <tbody>{sub_rows}</tbody>
-    </table>
-    """ if subs else f"<span class='muted'>{t('no_subs', lang)}</span>"}
-  </div>
-
-  <h4 style="margin:16px 0 8px 0;">Alle Medienordner ({len(sorted_shows)})</h4>
-  {shows_cards_html if shows_cards_html else f"<div class='card muted'>Noch keine Medien vorhanden. Starte einen Abgleich im Reiter {t('nav_catalog', lang)}!</div>"}
-  ''' if tab == 'library' else ''}
-
-  {f'''
-  <div class="card">
-    <h3 style="margin-top:0;">{t('settings_heading', lang)}</h3>
-    <form method="post" action="/settings" class="form-grid">
-      <label>
-        {t('label_media_root', lang)}
-        <input type="text" name="media_root" value="{html.escape(cfg.get('media_root','/media'))}" required>
-      </label>
-      <label>
-        {t('label_base_url', lang)}
-        <input type="text" name="base_url" value="{html.escape(cfg.get('base_url','http://localhost:8082'))}" required>
-      </label>
-      <label>
-        {t('label_jellyfin_url', lang)}
-        <input type="text" name="jellyfin_url" value="{html.escape(cfg.get('jellyfin_url','http://localhost:8096'))}">
-      </label>
-      <label>
-        {t('label_jellyfin_api_key', lang)}
-        <input type="text" name="jellyfin_api_key" value="{html.escape(cfg.get('jellyfin_api_key',''))}">
-      </label>
-      <label>
-        {t('label_default_mode', lang)}
-        <select name="default_mode">
-          <option value="strm" {'selected' if cfg.get('default_mode')=='strm' else ''}>{t('opt_strm', lang)}</option>
-          <option value="mp4" {'selected' if cfg.get('default_mode')=='mp4' else ''}>{t('opt_mp4', lang)}</option>
-        </select>
-      </label>
-      <label>
-        {t('label_sync_interval', lang)}
-        <input type="number" name="sync_interval_hours" value="{cfg.get('sync_interval_hours',12)}" min="1" max="168">
-      </label>
-      <label class="chk">
-        <input type="checkbox" name="use_proxy_in_strm" {'checked' if cfg.get('use_proxy_in_strm', False) else ''}>
-        {t('chk_use_proxy', lang)}
-      </label>
-      <label class="chk">
-        <input type="checkbox" name="auto_cleanup_expired" {'checked' if cfg.get('auto_cleanup_expired', True) else ''}>
-        {t('chk_cleanup_expired', lang)}
-      </label>
-      <div style="display:flex; gap:10px; margin-top:8px;">
-        <button type="submit" class="btn">{t('btn_save_settings', lang)}</button>
-        <button type="button" class="btn-sm" onclick="testJellyfin()">{t('btn_test_jellyfin', lang)}</button>
-      </div>
-      <div id="jfResult" style="margin-top:6px; font-size:0.88rem;"></div>
-    </form>
-  </div>
-  ''' if tab == 'settings' else ''}
-
-  <script>
-    async function checkProgress() {{
-      try {{
-        const res = await fetch('/api/progress');
-        const data = await res.json();
-        const box = document.getElementById('progressBox');
-        if (data.active) {{
-          box.style.display = 'block';
-          document.getElementById('progressText').innerText = data.current ? data.current : '{t("progress_working", lang)}';
-          document.getElementById('progressFill').style.width = data.percent + '%';
-        }} else {{
-          if (box.style.display === 'block') {{
-            box.style.display = 'none';
-            if (data.last_msg) alert(data.last_msg);
-            window.location.reload();
-          }}
-        }}
-      }} catch (e) {{}}
-    }}
-    setInterval(checkProgress, 1200);
-
-    async function testJellyfin() {{
-      const el = document.getElementById('jfResult');
-      el.innerHTML = '<span class="muted">Teste Verbindung...</span>';
-      try {{
-        const res = await fetch('/api/test-jellyfin');
-        const d = await res.json();
-        el.innerHTML = d.ok ? '<span style="color:#86efac;">✓ ' + d.msg + '</span>' : '<span class="err">✗ ' + d.msg + '</span>';
-      }} catch(e) {{
-        el.innerHTML = '<span class="err">✗ Fehler: ' + e + '</span>';
-      }}
-    }}
-  </script>
-</body>
-</html>
-"""
+@app.route("/api/snapshot/<cam_id>")
+@login_required
+def api_snapshot(cam_id):
+    with workers_lock:
+        worker = camera_workers.get(cam_id)
+    if not worker:
+        abort(404)
+    jpg = worker.get_jpeg()
+    ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+    return Response(
+        jpg,
+        mimetype="image/jpeg",
+        headers={"Content-Disposition": f'attachment; filename="snapshot_{cam_id}_{ts}.jpg"'}
+    )
 
 
-@app.post("/import")
-def route_import(
-    show_title: str = Form(...),
-    channel: str = Form(""),
-    raw_items: str = Form(...),
-    category: str = Form("Serien"),
-    mode: str = Form("strm"),
-    subscribe: Optional[str] = Form(None),
-    is_movie: Optional[str] = Form(None)
-):
+# ==============================================================================
+# API: ARCHIV & ZEITRAUM-EXPORT (NUR ADMIN)
+# ==============================================================================
+
+@app.route("/api/archive", methods=["GET"])
+@admin_required
+def api_archive_list():
+    ensure_daily_folders()
+    today = datetime.date.today().isoformat()
+    # ensure_daily_folders legt auch den morgigen Ordner an -> Zukunft nicht anzeigen
+    available_dates = sorted(
+        [d for d in os.listdir(RECORDINGS_DIR)
+         if DATE_RE.match(d) and d <= today and os.path.isdir(os.path.join(RECORDINGS_DIR, d))],
+        reverse=True
+    )
+    if today not in available_dates:
+        available_dates.insert(0, today)
+    date_filter = request.args.get("date", "").strip()
+    if date_filter not in available_dates:
+        date_filter = today
+    cam_filter = request.args.get("camera_id", "").strip()
+    t_from = parse_clock(request.args.get("from", ""), 0)
+    t_to = parse_clock(request.args.get("to", ""), 86400, is_end=True)
+    if t_to <= t_from:
+        t_from, t_to = 0, 86400
+
+    events = [e for e in load_events(date_filter)
+              if (not cam_filter or e["cam_id"] == cam_filter) and e["start"] < t_to and e["end"] > t_from]
+    now_sec = None
+    if date_filter == today:
+        now_sec = time.time() - datetime.datetime.strptime(today, "%Y-%m-%d").timestamp()
+    return jsonify({
+        "available_dates": available_dates,
+        "selected_date": date_filter,
+        "recordings": list_recordings(date_filter, cam_filter, t_from, t_to),
+        "events": events,
+        "window": {"from": t_from, "to": t_to},
+        "now_sec": now_sec
+    })
+
+
+def probe_duration(path):
     try:
-        items = json.loads(raw_items)
+        out = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", path],
+                             capture_output=True, text=True, timeout=30).stdout.strip()
+        return float(out)
     except Exception:
-        items = []
-
-    threading.Thread(
-        target=import_mediathek_items,
-        args=(show_title, channel, items, mode, bool(subscribe), category, bool(is_movie)),
-        daemon=True
-    ).start()
-    return RedirectResponse("/?tab=library", status_code=303)
+        return 0.0
 
 
-@app.post("/import-url")
-def route_import_url(
-    url: str = Form(...),
-    custom_title: str = Form(""),
-    mode: str = Form("strm"),
-    category: str = Form("YouTube")
-):
-    threading.Thread(
-        target=import_custom_url,
-        args=(url, custom_title, mode, category),
-        daemon=True
-    ).start()
-    return RedirectResponse("/?tab=library", status_code=303)
+CLIP_CACHE_DIR = os.path.join(tempfile.gettempdir(), "opencam_live_clips")
 
 
-@app.post("/settings")
-def route_settings(
-    media_root: str = Form("/media"),
-    base_url: str = Form("http://localhost:8082"),
-    jellyfin_url: str = Form("http://localhost:8096"),
-    jellyfin_api_key: str = Form(""),
-    default_mode: str = Form("strm"),
-    sync_interval_hours: int = Form(12),
-    use_proxy_in_strm: Optional[str] = Form(None),
-    auto_cleanup_expired: Optional[str] = Form(None)
-):
-    cfg = load_config()
-    cfg["media_root"] = media_root.strip() or "/media"
-    cfg["base_url"] = base_url.strip().rstrip("/")
-    cfg["jellyfin_url"] = jellyfin_url.strip().rstrip("/")
-    cfg["jellyfin_api_key"] = jellyfin_api_key.strip()
-    cfg["default_mode"] = default_mode
-    cfg["sync_interval_hours"] = max(1, sync_interval_hours)
-    cfg["use_proxy_in_strm"] = bool(use_proxy_in_strm)
-    cfg["auto_cleanup_expired"] = bool(auto_cleanup_expired)
-    save_config(cfg)
-    return RedirectResponse("/?tab=settings", status_code=303)
+def probe_live_duration(path):
+    """Dauer einer (noch wachsenden) fragmentierten MP4: ffprobe, sonst Paket-Durchlauf ohne Re-Encoding."""
+    d = probe_duration(path)
+    if d > 0:
+        return d
+    try:
+        res = subprocess.run(["ffmpeg", "-nostdin", "-i", path, "-map", "0:v:0", "-c", "copy", "-f", "null", "-"],
+                             capture_output=True, timeout=120)
+        times = re.findall(r"time=(\d+):(\d+):(\d+(?:\.\d+)?)", res.stderr.decode(errors="ignore"))
+        if times:
+            hh, mm, ss = times[-1]
+            return int(hh) * 3600 + int(mm) * 60 + float(ss)
+    except Exception:
+        pass
+    return 0.0
+
+
+@app.route("/api/archive/clip")
+@admin_required
+def api_archive_clip():
+    """Schneidet ein Ereignis (Start/Ende in Sekunden seit Mitternacht) als MP4-Clip aus den Aufnahmen."""
+    date_str = request.args.get("date", "").strip()
+    cam_id = request.args.get("camera_id", "").strip()
+    try:
+        t0 = max(0.0, float(request.args.get("start", "")))
+        t1 = min(86400.0, float(request.args.get("end", "")))
+    except ValueError:
+        return jsonify({"error": "Ungültige Zeit"}), 400
+    fmt = request.args.get("format", "mp4")
+    inline = request.args.get("inline") == "1"   # Wiedergabe im Browser statt Download (Live-Archiv)
+    cache_file = None
+    if inline and fmt == "mp4":
+        os.makedirs(CLIP_CACHE_DIR, exist_ok=True)
+        for fn in os.listdir(CLIP_CACHE_DIR):   # alte Zwischenspeicher aufraeumen
+            fp = os.path.join(CLIP_CACHE_DIR, fn)
+            try:
+                if time.time() - os.path.getmtime(fp) > 600:
+                    os.remove(fp)
+            except OSError:
+                pass
+        key = hashlib.md5(f"{date_str}|{cam_id}|{int(t0)}|{int(t1)}".encode()).hexdigest()
+        cache_file = os.path.join(CLIP_CACHE_DIR, key + ".mp4")
+        if os.path.isfile(cache_file) and time.time() - os.path.getmtime(cache_file) < 60:
+            return send_file(cache_file, mimetype="video/mp4", conditional=True)
+    if fmt == "gif":
+        t1 = min(t1, t0 + 30)   # GIFs auf 30 Sekunden begrenzen
+    if not DATE_RE.match(date_str) or not cam_id or t1 - t0 < 1 or t1 - t0 > 3600:
+        return jsonify({"error": "Ungültige Anfrage"}), 400
+
+    # Auch laufende ("recording") und gerade konvertierte ("processing") Aufnahmen verwenden -> Live-Suche
+    recs = list_recordings(date_str, cam_id, t0, t1)
+    if not recs:
+        return jsonify({"error": "Keine Aufnahme für diesen Zeitraum"}), 404
+
+    work = tempfile.mkdtemp(prefix="clip_")
+    after_this_request(lambda r: (shutil.rmtree(work, ignore_errors=True), r)[1])
+    parts = []
+    with CLIP_SEM:
+        for i, r in enumerate(recs):
+            path = os.path.join(RECORDINGS_DIR, date_str, r["dir"], r["filename"])
+            if not os.path.isfile(path) and r["filename"].endswith(".rec.mp4"):
+                # Konvertierung war inzwischen fertig -> finale Datei verwenden
+                path = os.path.join(RECORDINGS_DIR, date_str, r["dir"], r["filename"][:-len(".rec.mp4")] + ".mp4")
+            live = r["status"] == "recording"
+            wall = max(1.0, r["end_sec"] - r["start_sec"])
+            dur = probe_live_duration(path) if live else probe_duration(path)
+            scale = (dur / wall) if dur > 0 else 1.0   # Videodauer kann von der Echtzeit abweichen
+            a = max(0.0, t0 - r["start_sec"]) * scale
+            b = min(wall, t1 - r["start_sec"]) * scale
+            if live and dur > 0:
+                b = min(b, dur)   # nicht ueber das bisher geschriebene Ende hinaus
+            if b - a < 0.5:
+                continue
+            out = os.path.join(work, f"p{i}.mp4")
+            res = subprocess.run(
+                ["ffmpeg", "-nostdin", "-loglevel", "error", "-y", "-ss", f"{a:.3f}", "-i", path, "-t", f"{b - a:.3f}",
+                 "-c:v", "libx264", "-preset", "ultrafast" if inline else "veryfast", "-crf", "26", "-pix_fmt", "yuv420p", "-an",
+                 "-movflags", "+faststart", out], capture_output=True, timeout=600)
+            if res.returncode == 0 and os.path.isfile(out):
+                parts.append(out)
+        if not parts:
+            return jsonify({"error": "Clip konnte nicht erstellt werden"}), 500
+        final = parts[0]
+        if len(parts) > 1:
+            lst = os.path.join(work, "list.txt")
+            with open(lst, "w") as f:
+                f.writelines(f"file '{p}'\n" for p in parts)
+            final = os.path.join(work, "clip.mp4")
+            res = subprocess.run(["ffmpeg", "-nostdin", "-loglevel", "error", "-y", "-f", "concat", "-safe", "0",
+                                  "-i", lst, "-c", "copy", "-movflags", "+faststart", final], capture_output=True, timeout=600)
+            if res.returncode != 0:
+                final = parts[0]
+    h, m, sec = int(t0 // 3600), int(t0 % 3600 // 60), int(t0 % 60)
+    name = f"{re.sub(r'[^a-zA-Z0-9_-]', '_', recs[0]['camera_name'])}_{date_str}_{h:02d}{m:02d}{sec:02d}.mp4"
+    if fmt == "gif":
+        gif = os.path.join(work, "clip.gif")
+        res = subprocess.run(["ffmpeg", "-nostdin", "-loglevel", "error", "-y", "-i", final, "-vf",
+                              "fps=8,scale=480:-2:flags=lanczos,split[s0][s1];[s0]palettegen=max_colors=128[p];[s1][p]paletteuse",
+                              "-loop", "0", gif], capture_output=True, timeout=600)
+        if res.returncode != 0 or not os.path.isfile(gif):
+            return jsonify({"error": "GIF konnte nicht erstellt werden"}), 500
+        return send_file(gif, mimetype="image/gif", as_attachment=True, download_name=name[:-4] + ".gif")
+    if cache_file:   # kurz zwischenspeichern: der Browser fragt fuer Vor-/Zurueckspulen mehrfach an
+        tmp = cache_file + f".{uuid.uuid4().hex[:6]}.tmp"
+        shutil.copyfile(final, tmp)
+        os.replace(tmp, cache_file)
+        return send_file(cache_file, mimetype="video/mp4", conditional=True)
+    return send_file(final, mimetype="video/mp4", as_attachment=True, download_name=name)
+
+
+@app.route("/api/archive/snapshot/<date_str>/<filename>")
+@admin_required
+def api_archive_snapshot(date_str, filename):
+    if not DATE_RE.match(date_str) or not re.match(r"^[A-Za-z0-9_.-]+\.jpg$", filename):
+        abort(404)
+    path = os.path.join(RECORDINGS_DIR, date_str, "snapshots", filename)
+    if not os.path.isfile(path):
+        abort(404)
+    return send_file(path, mimetype="image/jpeg", max_age=3600)
+
+
+@app.route("/api/archive/video/<date_str>/<filename>")
+@admin_required
+def api_archive_video(date_str, filename):
+    if not re.match(r"^\d{4}-\d{2}-\d{2}$", date_str) or "/" in filename or "\\" in filename:
+        abort(400)
+    fpath = find_rec_file(date_str, filename)
+    if not fpath:
+        abort(404)
+    dl = request.args.get("download") == "1"
+    return send_file(fpath, mimetype="video/mp4", as_attachment=dl, download_name=filename)
+
+
+@app.route("/api/archive/video/<date_str>/<filename>", methods=["DELETE"])
+@admin_required
+def api_archive_delete(date_str, filename):
+    if not re.match(r"^\d{4}-\d{2}-\d{2}$", date_str) or "/" in filename or "\\" in filename:
+        abort(400)
+    fpath = find_rec_file(date_str, filename)
+    if fpath:
+        os.remove(fpath)
+    return jsonify({"status": "ok"})
+
+
+@app.route("/api/archive/export", methods=["GET"])
+@admin_required
+def api_archive_export_zip():
+    date_filter = request.args.get("date", "").strip()
+    time_from = request.args.get("from", "00:00").strip() or "00:00"
+    time_to = request.args.get("to", "23:59").strip() or "23:59"
+    cam_filter = request.args.get("camera_id", "").strip()
+
+    if not re.match(r"^\d{4}-\d{2}-\d{2}$", date_filter):
+        return jsonify({"error": "Ungültiges Datum"}), 400
+
+    target_dir = os.path.join(RECORDINGS_DIR, date_filter)
+    if not os.path.isdir(target_dir):
+        return jsonify({"error": "Ordner nicht gefunden"}), 404
+
+    t_from = parse_clock(time_from, 0)
+    t_to = parse_clock(time_to, 86400, is_end=True)
+    mem_zip = tempfile.TemporaryFile()
+    with zipfile.ZipFile(mem_zip, mode="w", compression=zipfile.ZIP_STORED) as zf:
+        for rec in list_recordings(date_filter, cam_filter, t_from, t_to):
+            if rec["status"] == "ready":
+                zf.write(os.path.join(target_dir, rec["dir"], rec["filename"]),
+                         arcname="/".join(x for x in (date_filter, rec["dir"], rec["filename"]) if x))
+
+    mem_zip.seek(0)
+    zip_name = f"OpenCam_Archive_{date_filter}_{time_from.replace(':','')}-{time_to.replace(':','')}.zip"
+    return send_file(mem_zip, mimetype="application/zip", as_attachment=True, download_name=zip_name)
+
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=PORT, threaded=True)
